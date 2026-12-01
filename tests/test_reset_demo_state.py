@@ -213,5 +213,75 @@ class TestTruncateBigQueryViaCli(unittest.TestCase):
         self.assertIn("[ERROR] Failed to truncate table 'test-proj.agent_telemetry.agent_events'", stderr.getvalue())
 
 
+class TestResetGitAndCliErrorSurfacing(unittest.TestCase):
+    def test_reset_git_fails_when_ls_remote_errors_instead_of_assuming_branch_missing(self):
+        clone_ok = subprocess.CompletedProcess(args=["git", "clone"], returncode=0, stdout="", stderr="")
+        fetch_ok = subprocess.CompletedProcess(args=["git", "fetch"], returncode=0, stdout="", stderr="")
+        ls_remote_err = subprocess.CompletedProcess(
+            args=["git", "ls-remote"],
+            returncode=128,
+            stdout="",
+            stderr="fatal: Could not read from remote repository.",
+        )
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("subprocess.run", side_effect=[clone_ok, fetch_ok, ls_remote_err]), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            ok = reset_demo_state.reset_git_repository(
+                project_id="test-proj",
+                deploy_key_override="-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+                dry_run=False,
+            )
+
+        self.assertFalse(ok)
+        self.assertIn("[ERROR] Git reset failed:", stderr.getvalue())
+        self.assertIn("check remote new_version branch", stderr.getvalue())
+
+    def test_reset_git_fails_when_ls_files_errors_instead_of_assuming_empty_branch(self):
+        ok_proc = subprocess.CompletedProcess(args=["git"], returncode=0, stdout="refs/heads/new_version\n", stderr="")
+        ls_files_err = subprocess.CompletedProcess(
+            args=["git", "ls-files"],
+            returncode=128,
+            stdout="",
+            stderr="fatal: index file corrupt",
+        )
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("subprocess.run", side_effect=[ok_proc, ok_proc, ok_proc, ok_proc, ls_files_err]), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            ok = reset_demo_state.reset_git_repository(
+                project_id="test-proj",
+                deploy_key_override="-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+                dry_run=False,
+            )
+
+        self.assertFalse(ok)
+        self.assertIn("[ERROR] Git reset failed:", stderr.getvalue())
+        self.assertIn("list tracked files on new_version", stderr.getvalue())
+
+    def test_main_exits_with_clear_error_when_project_id_missing(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", ["reset_demo_state.py", "--project", "", "--yes"]), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                reset_demo_state.main()
+
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("Google Cloud project ID could not be determined", stderr.getvalue())
+
+    def test_main_exits_with_clear_error_when_key_file_unreadable(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(
+            sys,
+            "argv",
+            ["reset_demo_state.py", "--project", "test-proj", "--yes", "--key-file", "/nonexistent/deploy_key"],
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                reset_demo_state.main()
+
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("Unable to read SSH deploy key file", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -105,8 +105,11 @@ def get_deploy_key(project_id: str, secret_id: str = "github-deploy-key") -> Opt
         )
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
-    except Exception:
-        pass
+        err_detail = (res.stderr or res.stdout or "").strip()
+        if err_detail:
+            print(f"[WARN] Could not retrieve secret '{secret_id}' via gcloud CLI: {err_detail}", file=sys.stderr)
+    except Exception as e:
+        print(f"[WARN] Could not retrieve secret '{secret_id}' via gcloud CLI: {e}", file=sys.stderr)
 
     return None
 
@@ -298,13 +301,12 @@ def reset_git_repository(
             # Fetch all branches
             run_git_command(["git", "fetch", "origin"], cwd=temp_dir, env=git_env, desc="git fetch")
 
-            # Check if remote new_version exists
-            ls_remote = subprocess.run(
+            # Check if remote new_version exists (fail loudly on git error instead of assuming absent)
+            ls_remote = run_git_command(
                 ["git", "ls-remote", "--heads", "origin", "new_version"],
                 cwd=temp_dir,
                 env=git_env,
-                capture_output=True,
-                text=True,
+                desc="check remote new_version branch",
             )
             has_remote_nv = bool(ls_remote.stdout.strip())
 
@@ -326,14 +328,14 @@ def reset_git_repository(
                     desc="checkout new_version from main",
                 )
 
-            # Inspect files on new_version
-            tracked_files = subprocess.run(
+            # Inspect files on new_version (fail loudly on git error instead of assuming empty)
+            ls_files = run_git_command(
                 ["git", "ls-files"],
                 cwd=temp_dir,
                 env=git_env,
-                capture_output=True,
-                text=True,
-            ).stdout.strip().splitlines()
+                desc="list tracked files on new_version",
+            )
+            tracked_files = [f for f in ls_files.stdout.strip().splitlines() if f]
 
             print(f"[*] Tracked files currently on 'new_version': {len(tracked_files)}")
             for f in tracked_files:
@@ -450,6 +452,14 @@ def main():
 
     args = parser.parse_args()
 
+    if not args.project:
+        print(
+            "[ERROR] Google Cloud project ID could not be determined. "
+            "Pass --project <PROJECT_ID> or set GOOGLE_CLOUD_PROJECT.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     # Determine scope: bq, git (default: both BigQuery and GitHub)
     if args.bq_only and args.git_only:
         reset_bq = True
@@ -494,8 +504,15 @@ def main():
 
     deploy_key_override = None
     if args.key_file:
-        with open(args.key_file, "r") as f:
-            deploy_key_override = f.read().strip()
+        try:
+            with open(args.key_file, "r", encoding="utf-8") as f:
+                deploy_key_override = f.read().strip()
+        except OSError as e:
+            print(
+                f"[ERROR] Unable to read SSH deploy key file '{args.key_file}': {e}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     bq_ok = True
     git_ok = True

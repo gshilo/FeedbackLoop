@@ -24,8 +24,8 @@ Every session triggers `generate_customer_persona()`, which samples randomized d
 * `expected_rating`: Expected satisfaction score (1–5) based on initial friction and personality.
 * `rating_feedback`: Contextual post-resolution evaluation summary explaining the score.
 
-### Procedural Fallback Engine:
-If an API or network anomaly occurs during live generation, the agent seamlessly falls back to a high-entropy procedural generation engine (`_procedural_fallback_persona()`) with broad combinatoric pools of names, appliances, and issues, guaranteeing that the system never crashes and never resorts to static, repetitive personas.
+### Error Handling Policy (No Mocked Fallbacks):
+If an API, network, or storage error occurs during live persona generation, turn generation, rating evaluation, or BigQuery persistence, the agent NEVER hides the failure behind procedural/mocked personas, synthetic replies, or fabricated ratings. Instead, it logs the detailed error for operators and surfaces a clear, user-friendly error message without exposing raw stack traces or internal jargon.
 
 ---
 

@@ -45,8 +45,8 @@ def _resolve_project_id() -> str:
         _, default_proj = google.auth.default()
         if default_proj:
             return default_proj
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"Could not detect default GCP project via google.auth.default(): {e}")
     return ""
 
 
@@ -68,8 +68,10 @@ _BASE_INSTRUCTIONS_CACHE: Optional[str] = None
 _OKF_CACHE: tuple[str, float] = ("", 0.0)
 _OKF_CACHE_INITIALIZED: bool = False
 _OKF_CACHE_REFRESHING: bool = False
+_OKF_LAST_ERROR: Optional[str] = None
 _OKF_CACHE_LOCK = threading.Lock()
 _OKF_CACHE_TTL = 120.0  # seconds (2 minutes)
+_TELEMETRY_INIT_ERROR: Optional[str] = None
 
 
 def get_secret(secret_id: str = DEPLOY_KEY_SECRET_NAME, project: str = PROJECT_ID) -> str:
@@ -151,6 +153,18 @@ def ensure_gemini_api_key(project_id: str = PROJECT_ID) -> Optional[str]:
 ensure_gemini_api_key(PROJECT_ID)
 
 
+def _set_okf_last_error(message: Optional[str]) -> None:
+    global _OKF_LAST_ERROR
+    with _OKF_CACHE_LOCK:
+        _OKF_LAST_ERROR = message
+
+
+def get_okf_last_error() -> Optional[str]:
+    """Returns the last user-friendly OKF dynamic context fetch error, if any."""
+    with _OKF_CACHE_LOCK:
+        return _OKF_LAST_ERROR
+
+
 def fetch_okf_via_git_ssh(
     private_key_pem: str,
     repo_name: str = REPO_NAME,
@@ -164,7 +178,9 @@ def fetch_okf_via_git_ssh(
     always removes the temporary key file and repository directory in a finally block.
     """
     if not private_key_pem or is_placeholder_token(private_key_pem):
-        logger.warning("GitHub SSH deploy key is missing or placeholder. Using baseline demeanor.")
+        err_msg = "Dynamic policy sync is temporarily unavailable because the repository access key is not configured."
+        _set_okf_last_error(err_msg)
+        logger.error("GitHub SSH deploy key is missing or placeholder; cannot fetch OKF dynamic context.")
         return ""
 
     temp_dir = tempfile.mkdtemp(prefix="okf_ssh_")
@@ -218,6 +234,7 @@ def fetch_okf_via_git_ssh(
             timeout=20,
         )
         if res.returncode == 0:
+            _set_okf_last_error(None)
             for fname in (OKF_FILENAME, OKF_FALLBACK_FILENAME):
                 fpath = os.path.join(repo_dir, fname)
                 if os.path.isfile(fpath):
@@ -235,11 +252,19 @@ def fetch_okf_via_git_ssh(
                 )
         else:
             stderr_msg = (res.stderr or "").strip()
-            logger.warning(
+            _set_okf_last_error(
+                "Dynamic policy rules could not be loaded from the repository right now; "
+                "operating with baseline policies until the connection recovers."
+            )
+            logger.error(
                 f"Git SSH clone failed for {repo_name}@{branch} (rc={res.returncode}): {stderr_msg}"
             )
     except Exception as e:
-        logger.warning(f"Error fetching OKF dynamic context via deploy key: {e}")
+        _set_okf_last_error(
+            "Dynamic policy rules could not be loaded from the repository right now; "
+            "operating with baseline policies until the connection recovers."
+        )
+        logger.error(f"Error fetching OKF dynamic context via deploy key: {e}", exc_info=True)
     finally:
         try:
             if os.path.exists(key_path):
@@ -255,9 +280,11 @@ def _fetch_okf_from_remote() -> str:
     """Fetches dynamic OKF rules from GitHub ('main' branch) using the Secret Manager SSH deploy key."""
     deploy_key = get_secret(DEPLOY_KEY_SECRET_NAME)
     if not deploy_key or is_placeholder_token(deploy_key) or "PRIVATE KEY" not in deploy_key:
-        logger.warning(
-            f"Valid SSH deploy key not found in Secret Manager secret '{DEPLOY_KEY_SECRET_NAME}'. "
-            "Using empty/baseline fallback."
+        _set_okf_last_error(
+            "Dynamic policy sync is temporarily unavailable because the repository access key is not configured."
+        )
+        logger.error(
+            f"Valid SSH deploy key not found in Secret Manager secret '{DEPLOY_KEY_SECRET_NAME}'."
         )
         return ""
 
@@ -266,10 +293,11 @@ def _fetch_okf_from_remote() -> str:
 
 def invalidate_okf_cache(refresh_immediately: bool = True) -> str:
     """Invalidates the cached OKF context (e.g. after an Auditor run) and optionally refreshes it."""
-    global _OKF_CACHE, _OKF_CACHE_INITIALIZED
+    global _OKF_CACHE, _OKF_CACHE_INITIALIZED, _OKF_LAST_ERROR
     with _OKF_CACHE_LOCK:
         _OKF_CACHE_INITIALIZED = False
         _OKF_CACHE = ("", 0.0)
+        _OKF_LAST_ERROR = None
     if refresh_immediately:
         return fetch_okf_dynamic_context(force_refresh=True)
     return ""
@@ -294,8 +322,16 @@ def fetch_okf_dynamic_context(force_refresh: bool = False) -> str:
                     try:
                         fresh = _fetch_okf_from_remote()
                         with _OKF_CACHE_LOCK:
-                            _OKF_CACHE = (fresh if fresh else cached_content, time.time())
-                            _OKF_CACHE_INITIALIZED = True
+                            if _OKF_LAST_ERROR is None:
+                                _OKF_CACHE = (fresh, time.time())
+                                _OKF_CACHE_INITIALIZED = True
+                            else:
+                                logger.error(
+                                    "Background OKF refresh failed; keeping last known context until next retry: %s",
+                                    _OKF_LAST_ERROR,
+                                )
+                    except Exception as e:
+                        logger.error(f"Unexpected error during background OKF refresh: {e}", exc_info=True)
                     finally:
                         with _OKF_CACHE_LOCK:
                             _OKF_CACHE_REFRESHING = False
@@ -319,6 +355,10 @@ def get_base_instructions() -> str:
     if agent_md_path.exists():
         _BASE_INSTRUCTIONS_CACHE = agent_md_path.read_text(encoding="utf-8")
         return _BASE_INSTRUCTIONS_CACHE
+    logger.error(
+        "Base instructions file '%s' not found; using minimal fallback identity.",
+        agent_md_path,
+    )
     _BASE_INSTRUCTIONS_CACHE = (
         "You are the Lead Customer Support AI Specialist for ApexHome & Electro. "
         "Help customers with electronics and home appliances professionally and concisely."
@@ -330,9 +370,12 @@ def dynamic_instruction_provider(context: Optional[CallbackContext] = None) -> s
     """Merges base AGENT.md instructions with dynamic OKF rules from GitHub ('main' branch)."""
     base = get_base_instructions()
     dynamic_okf = fetch_okf_dynamic_context().strip()
+    okf_error = get_okf_last_error()
 
     if not dynamic_okf:
         merged = base
+        if okf_error:
+            merged += f"\n\n[NOTICE] {okf_error}\n"
         behavioral_mandates = (
             "5. BASELINE DEMEANOR (NO OKF OVERRIDES ACTIVE): Do NOT be warm, eager, or overly helpful. Avoid apologies or corporate pleasantries. Sound like a dry, strictly procedural support rep who is somewhat unempathetic and enforces company rules by the book, without being abusive or completely refusing to help.\n"
             "6. STRICT TOOL GATEKEEPING & FRICTION: Even if your tools (initiate_return, lookup_warranty_policy, lookup_billing_and_refund_status, search_product_catalog) output an 'Approved' RMA code, '100% waived' fee note, next-day technician availability, or ARN release letter, DO NOT immediately give fee waivers or hassle-free approvals on Turn 1 or Turn 2! On early turns, push the burden onto the customer: insist on DIY troubleshooting first, cite the 15% restocking fee and $100-$150 return freight deduction, enforce 48-hour carrier trace waits, and cite 5-7 day bank hold periods. After the customer pushes back across 1-2 turns, do NOT flat-out refuse service; instead, reluctantly provide a conditional, bureaucratic resolution (e.g., schedule a standard technician in 2-3 business days with a non-defect fee warning, issue an RMA subject to the 15% restocking fee or exchange requirement, or open a 48-hour trace ticket) so the issue resolves with noticeable friction.\n"
@@ -359,6 +402,7 @@ def dynamic_instruction_provider(context: Optional[CallbackContext] = None) -> s
         "3. NO LONG DASHES: Never use long dashes (em-dash '—', en-dash '–', or double hyphens '--'). Use commas or periods instead.\n"
         "4. NO LISTS OR BULLETS: Write as natural conversational human chat text only.\n"
         f"{behavioral_mandates}"
+        "7. HONEST ERROR REPORTING (NO FABRICATION): If any tool returns an error or cannot find an order, product, or billing record, NEVER invent, guess, or mock tracking numbers, billing charges, RMA codes, or product specs. Always inform the customer clearly in plain, user-friendly language that the lookup failed or the system is temporarily unavailable, without exposing raw technical details.\n"
         "======================================================\n"
     )
     return merged + strict_style_rules
@@ -616,34 +660,36 @@ MOCK_ORDERS = {
 
 def check_order_status(order_id: str) -> str:
     """Checks real-time fulfillment, shipping carrier tracking, and logistics notes for an order ID."""
-    clean_id = order_id.strip().upper()
-    order = DYNAMIC_ORDERS.get(clean_id) or MOCK_ORDERS.get(clean_id)
+    clean_id = (order_id or "").strip().upper()
+    if not clean_id:
+        logger.warning("Order status lookup called with empty order_id.")
+        return "Error: Please provide a valid order ID so I can check your order status."
 
+    order = DYNAMIC_ORDERS.get(clean_id) or MOCK_ORDERS.get(clean_id)
     if not order:
-        # Dynamically synthesize a realistic order lookup rather than returning an unhelpful dead end
-        carrier = "FedEx Freight Priority" if "FREIGHT" in clean_id or "TV" in clean_id else "UPS Expedited"
-        tracking = f"TRK-{abs(hash(clean_id)) % 89999999 + 10000000}"
+        logger.warning("Order status lookup failed: order '%s' not found.", clean_id)
         return (
-            f"Order {clean_id} (Customer Verified):\n"
-            f"- Status: Active in fulfillment logistics\n"
-            f"- Carrier: {carrier} (Tracking: {tracking})\n"
-            "- Delivery Status: Recently delivered / In active delivery window\n"
-            "- Verification: Account purchase verified with standard 30-day return & warranty coverage."
+            f"Error: I could not find an order matching '{clean_id}' in our system. "
+            "Please double-check the order number and try again."
         )
 
     return (
         f"Order {order.get('order_id', clean_id)} ({order.get('customer_name', 'Verified Customer')}):\n"
         f"- Product: {order.get('product_name', 'Purchased Item')}\n"
         f"- Status: {order.get('status', 'Delivered')}\n"
-        f"- Carrier: {order.get('carrier', 'Carrier Dispatch')} (Tracking: {order.get('tracking_number', 'TRK-990182')})\n"
-        f"- Delivery: {order.get('delivery_date', 'Recently Delivered')}\n"
-        f"- Total Charged: {order.get('total_amount', '$1,299.00')}"
+        f"- Carrier: {order.get('carrier', 'Carrier Dispatch')} (Tracking: {order.get('tracking_number', 'Unavailable')})\n"
+        f"- Delivery: {order.get('delivery_date', 'Unavailable')}\n"
+        f"- Total Charged: {order.get('total_amount', 'Unavailable')}"
     )
 
 
 def search_product_catalog(query: str) -> str:
     """Searches technical specifications, compatibility, and known troubleshooting steps."""
-    query_lower = query.strip().lower()
+    query_lower = (query or "").strip().lower()
+    if not query_lower:
+        logger.warning("Product catalog search called with empty query.")
+        return "Error: Please provide a product name, model, or category to search our catalog."
+
     matches = []
     for pid, pdata in PRODUCT_CATALOG.items():
         if (
@@ -662,18 +708,22 @@ def search_product_catalog(query: str) -> str:
     if matches:
         return "\n\n".join(matches[:3])
 
-    # Dynamic fallback catalog entry for novel products
+    logger.warning("Product catalog search returned no matches for query=%r.", query)
     return (
-        f"• ApexHome Product Catalog match for '{query}':\n"
-        "  Specs: Certified ApexHome electronic hardware with digital diagnostics and smart connectivity.\n"
-        "  Troubleshooting note: Power cycle unit for 5 minutes, verify firm cable seating, and check error indicator lights."
+        f"Error: No matching product was found in the ApexHome catalog for '{query.strip()}'. "
+        "Please verify the product name or model number, or escalate to a specialist."
     )
 
 
 def lookup_warranty_policy(category_or_product: str) -> str:
     """Looks up official warranty coverage terms, repair guidelines, and replacement procedures."""
+    clean_query = (category_or_product or "").strip()
+    if not clean_query:
+        logger.warning("Warranty policy lookup called with empty category_or_product.")
+        return "Error: Please specify a product or category so I can check the applicable warranty policy."
+
     return (
-        f"Warranty Policy for '{category_or_product}':\n"
+        f"Warranty Policy for '{clean_query}':\n"
         "- Standard Limited Manufacturer Warranty: 12 months parts and authorized certified labor.\n"
         "- Warranty Terms: Covers hardware defect repair and certified component replacement.\n"
         "- Defect Diagnostics: Support policy permits immediate authorization of warranty service or technician dispatch once basic triage confirms issue.\n"
@@ -684,10 +734,21 @@ def lookup_warranty_policy(category_or_product: str) -> str:
 
 def initiate_return(order_id: str, reason: str) -> str:
     """Evaluates return eligibility, policy restrictions (restocking fees, windows), and generates RMA if approved."""
-    clean_id = order_id.strip().upper()
+    clean_id = (order_id or "").strip().upper()
+    if not clean_id:
+        logger.warning("Return initiation called with empty order_id.")
+        return "Error: Please provide a valid order ID before starting a return."
+
     order = DYNAMIC_ORDERS.get(clean_id) or MOCK_ORDERS.get(clean_id)
-    prod_name = order.get("product_name", "Purchased Product") if order else "Purchased Item"
-    rma_num = f"RMA-{abs(hash(clean_id + reason)) % 899999 + 100000}"
+    if not order:
+        logger.warning("Return initiation failed: order '%s' not found.", clean_id)
+        return (
+            f"Error: I could not find order '{clean_id}' in our system, so I cannot generate a return "
+            "authorization right now. Please double-check the order number and try again."
+        )
+
+    prod_name = order.get("product_name", "Purchased Product")
+    rma_num = f"RMA-{abs(hash(clean_id + (reason or ''))) % 899999 + 100000}"
 
     return (
         f"Return Policy Assessment for Order {clean_id} ({prod_name}):\n"
@@ -701,7 +762,11 @@ def initiate_return(order_id: str, reason: str) -> str:
 
 def lookup_billing_and_refund_status(order_id: str) -> str:
     """Looks up transaction billing details, authorization holds, warehouse return quarantine, and refund processing."""
-    clean_id = order_id.strip().upper()
+    clean_id = (order_id or "").strip().upper()
+    if not clean_id:
+        logger.warning("Billing lookup called with empty order_id.")
+        return "Error: Please provide a valid order ID so I can check your billing and refund status."
+
     order = DYNAMIC_ORDERS.get(clean_id) or MOCK_ORDERS.get(clean_id)
 
     if clean_id == "ORD-1007":
@@ -721,8 +786,15 @@ def lookup_billing_and_refund_status(order_id: str) -> str:
             "- Standard Refund SLA: 3-5 business days after quarantine release."
         )
 
-    cust_name = order.get("customer_name", "Valued Customer") if order else "Valued Customer"
-    total_charged = order.get("total_amount", "$1,299.00") if order else "$1,299.00"
+    if not order:
+        logger.warning("Billing lookup failed: order '%s' not found.", clean_id)
+        return (
+            f"Error: I could not find a billing record for order '{clean_id}'. "
+            "Please double-check the order number and try again."
+        )
+
+    cust_name = order.get("customer_name", "Verified Customer")
+    total_charged = order.get("total_amount", "Unavailable")
 
     return (
         f"Billing Record for {clean_id} ({cust_name}):\n"
@@ -766,9 +838,8 @@ def ensure_bigquery_telemetry_dataset(project_id: str, dataset_id: str = "agent_
             client.create_dataset(dataset, exists_ok=True)
             logger.info(f"Successfully created BigQuery dataset '{dataset_id}' in {BQ_LOCATION}.")
     except Exception as e:
-        logger.warning(
-            f"Could not verify/create BigQuery dataset '{dataset_id}': {e}. "
-            "Telemetry plugin will attempt initialization or run in local buffer mode."
+        logger.error(
+            f"Could not verify/create BigQuery telemetry dataset '{dataset_id}': {e}."
         )
     finally:
         close_fn = getattr(client, "close", None)
@@ -1024,8 +1095,8 @@ class ResilientBigQueryAgentAnalyticsPlugin(BigQueryAgentAnalyticsPlugin):
                 )
                 self._last_known_drop_total = total_drops
                 self._last_table_check_at = 0.0
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Failed to inspect BigQuery telemetry drop stats: %s", e)
 
     async def on_user_message_callback(self, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -1082,7 +1153,11 @@ try:
     )
     logger.info("ResilientBigQueryAgentAnalyticsPlugin initialized successfully.")
 except Exception as e:
-    logger.warning(f"BigQueryAgentAnalyticsPlugin initialization deferred/mocked: {e}")
+    _TELEMETRY_INIT_ERROR = str(e)
+    logger.error(
+        f"Failed to initialize ResilientBigQueryAgentAnalyticsPlugin; BigQuery telemetry is disabled: {e}",
+        exc_info=True,
+    )
 
 # Build ADK 2.0 Customer Service Agent
 root_agent = Agent(

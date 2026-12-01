@@ -8,8 +8,6 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -176,6 +174,8 @@ class TestWriteCustomerRatingToBigQuery:
         assert res["destination"] == "bigquery"
         assert res["table"] == "experthub-510907.demo.customer_ratings"
         assert res["errors"] == bq_errors
+        assert res.get("user_message")
+        assert "bad row" not in res["user_message"]
 
     def test_handles_bigquery_client_exception(self):
         with patch.object(
@@ -195,6 +195,8 @@ class TestWriteCustomerRatingToBigQuery:
 
         assert res["status"] == "error"
         assert "BQ network error" in res["error"]
+        assert res.get("user_message")
+        assert "BQ network error" not in res["user_message"]
 
 
 class TestNoAlloyDbOrPg8000References:

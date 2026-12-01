@@ -48,8 +48,8 @@ def get_default_project() -> str:
         proj = res.stdout.strip()
         if res.returncode == 0 and proj and proj != "(unset)":
             return proj
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[WARN] Could not detect default gcloud project: {e}", file=sys.stderr)
     return ""
 
 
@@ -138,8 +138,11 @@ def _ensure_service_agent_iam(project: str) -> None:
                 policy_data = json.loads(policy_res.stdout)
                 for b in policy_data.get("bindings", []):
                     existing_bindings[b.get("role", "")] = set(b.get("members", []))
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[WARN] Could not parse project IAM policy JSON: {e}", file=sys.stderr)
+        elif policy_res.returncode != 0:
+            err_detail = (policy_res.stderr or policy_res.stdout or "").strip()
+            print(f"[WARN] Could not read project IAM policy: {err_detail}", file=sys.stderr)
 
         required_pairs = [
             (aip_sa, "roles/serviceusage.serviceUsageConsumer"),
@@ -172,6 +175,12 @@ def _ensure_service_agent_iam(project: str) -> None:
             )
             if bind_res.returncode == 0:
                 added_any = True
+            else:
+                err_detail = (bind_res.stderr or bind_res.stdout or "").strip()
+                print(
+                    f"[WARN] Could not bind role '{role}' to '{member}': {err_detail}",
+                    file=sys.stderr,
+                )
 
         if added_any:
             print("[INFO] Applied Vertex AI service agent IAM roles; waiting 15s for IAM propagation...")
@@ -181,14 +190,16 @@ def _ensure_service_agent_iam(project: str) -> None:
 
 
 def find_existing_agent_engine_id(project: str, region: str, display_name: str) -> Optional[str]:
+    errors = []
     try:
         import vertexai
         client = vertexai.Client(project=project, location=region)
         for re in client.agent_engines.list():
             if re.api_resource.display_name == display_name:
                 return re.api_resource.name.split("/")[-1]
-    except Exception:
-        pass
+        return None
+    except Exception as e:
+        errors.append(f"vertexai.Client: {e}")
     try:
         import vertexai
         from vertexai.preview import reasoning_engines
@@ -196,25 +207,36 @@ def find_existing_agent_engine_id(project: str, region: str, display_name: str) 
         for re in reasoning_engines.ReasoningEngine.list():
             if re.display_name == display_name:
                 return re.resource_name.split("/")[-1]
-    except Exception:
-        pass
+        return None
+    except Exception as e:
+        errors.append(f"ReasoningEngine.list: {e}")
     try:
-        tok = subprocess.run(
+        tok_res = subprocess.run(
             ["gcloud", "auth", "print-access-token"],
             capture_output=True,
             text=True,
             check=False,
-        ).stdout.strip()
-        if tok:
-            url = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{region}/reasoningEngines"
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                for re_obj in data.get("reasoningEngines", []):
-                    if re_obj.get("displayName") == display_name:
-                        return re_obj.get("name", "").split("/")[-1]
-    except Exception:
-        pass
+        )
+        tok = tok_res.stdout.strip()
+        if tok_res.returncode != 0 or not tok:
+            raise RuntimeError(tok_res.stderr.strip() or "gcloud returned an empty access token")
+        url = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{region}/reasoningEngines"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            for re_obj in data.get("reasoningEngines", []):
+                if re_obj.get("displayName") == display_name:
+                    return re_obj.get("name", "").split("/")[-1]
+        return None
+    except Exception as e:
+        errors.append(f"REST API: {e}")
+
+    if errors:
+        print(
+            "[WARN] Unable to check for an existing Agent Engine instance; proceeding with new deployment. "
+            f"Details: {'; '.join(errors)}",
+            file=sys.stderr,
+        )
     return None
 
 
