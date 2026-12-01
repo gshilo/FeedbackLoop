@@ -1099,6 +1099,16 @@
               </button>
             </div>
 
+            <div class="tab-error-banner" id="auditor-error-banner" style="margin-top: 0.75rem;">
+              <div class="tab-error-content">
+                <span style="font-size: 1.1rem;">⚠️</span>
+                <span id="auditor-error-message">The Auditor Agent couldn't complete the audit right now.</span>
+              </div>
+              <button class="btn btn-danger" style="padding: 0.35rem 0.75rem; font-size: 0.8rem;" onclick="runAuditorAgent()">
+                ↻ Retry Audit
+              </button>
+            </div>
+
             <div class="auditor-box" id="auditor-results" style="margin-top: 1.25rem; display: none;">
               <div style="font-size: 0.85rem; font-weight: 600; color: #a78bfa; margin-bottom: 0.4rem;">
                 Detected Issues & Bottlenecks:
@@ -1165,7 +1175,7 @@
           </div>
           <div class="kpi-card">
             <div style="font-size: 0.8rem; color: #94a3b8;">Token Optimization</div>
-            <div class="kpi-val" id="kpi-savings" style="color: #c084fc;">-28%</div>
+            <div class="kpi-val" id="kpi-savings" style="color: #c084fc;">-</div>
             <div class="kpi-sub">OKF rules compression</div>
           </div>
         </div>
@@ -1238,7 +1248,7 @@
             </div>
           </div>
           <div style="display: flex; gap: 0.75rem; align-items: center;">
-            <span style="font-size: 0.8rem; color: #64748b;" id="ca-last-updated">Last analyzed: Just now</span>
+            <span style="font-size: 0.8rem; color: #64748b;" id="ca-last-updated">Not yet loaded</span>
             <button class="btn btn-outline" style="padding: 0.35rem 0.75rem; font-size: 0.8rem;" onclick="loadCustomerAnalysisData(true)" id="btn-refresh-customer-analysis">
               ↻ Refresh Analysis
             </button>
@@ -1262,7 +1272,7 @@
             <div style="display: flex; align-items: center; gap: 0.6rem;">
               <span class="badge badge-active" style="font-size: 0.72rem;">● BQ AI Pushdown Active</span>
               <span style="font-size: 0.82rem; font-weight: 500; color: #f1f5f9;">BigQuery AI Functions: <code style="color: #60a5fa;">AI.IF</code> + <code style="color: #a78bfa;">AI.GENERATE</code></span>
-              <span style="font-size: 0.75rem; color: #64748b;" id="ca-sql-duration">Duration: ~850ms</span>
+              <span style="font-size: 0.75rem; color: #64748b;" id="ca-sql-duration">Duration: -</span>
             </div>
             <div style="display: flex; align-items: center; gap: 0.5rem;">
               <span style="font-size: 0.75rem; color: #60a5fa;" id="ca-sql-toggle-text">Show SQL Query ▾</span>
@@ -1277,22 +1287,22 @@
         <div class="kpi-row">
           <div class="kpi-card">
             <div style="font-size: 0.8rem; color: #94a3b8;">Overall Customer CSAT</div>
-            <div class="kpi-val" id="ca-kpi-csat" style="color: #fbbf24;">3.9</div>
+            <div class="kpi-val" id="ca-kpi-csat" style="color: #fbbf24;">-</div>
             <div class="kpi-sub">Mean star rating (1–5 scale)</div>
           </div>
           <div class="kpi-card">
             <div style="font-size: 0.8rem; color: #94a3b8;">Customer Sentiment Positivity</div>
-            <div class="kpi-val" id="ca-kpi-positivity" style="color: #34d399;">69.6%</div>
+            <div class="kpi-val" id="ca-kpi-positivity" style="color: #34d399;">-</div>
             <div class="kpi-sub">Positive ratings & reviews</div>
           </div>
           <div class="kpi-card">
             <div style="font-size: 0.8rem; color: #94a3b8;">Total Feedback Reviews</div>
-            <div class="kpi-val" id="ca-kpi-total" style="color: #60a5fa;">23</div>
+            <div class="kpi-val" id="ca-kpi-total" style="color: #60a5fa;">-</div>
             <div class="kpi-sub">demo.customer_ratings</div>
           </div>
           <div class="kpi-card">
             <div style="font-size: 0.8rem; color: #94a3b8;">Total Return Requests (RMA)</div>
-            <div class="kpi-val" id="ca-kpi-returns" style="color: #f43f5e;">9</div>
+            <div class="kpi-val" id="ca-kpi-returns" style="color: #f43f5e;">-</div>
             <div class="kpi-sub">v_tool_completed (initiate_return)</div>
           </div>
         </div>
@@ -1608,6 +1618,39 @@
     let activeSessionPacing = 'human';
     let eventSource = null;
 
+    async function extractApiError(res, fallbackMessage) {
+      try {
+        const body = await res.json();
+        if (body && typeof body.error === 'string' && body.error.trim()) {
+          return body.error.trim();
+        }
+        if (body && typeof body.message === 'string' && body.message.trim()) {
+          return body.message.trim();
+        }
+      } catch (_) {}
+      return fallbackMessage;
+    }
+
+    function appendChatError(message) {
+      removeTypingIndicator();
+      const chatBox = document.getElementById('chat-stream');
+      if (!chatBox) return;
+      const errEl = document.createElement('div');
+      errEl.className = 'chat-message';
+      errEl.style.background = 'rgba(244, 63, 94, 0.12)';
+      errEl.style.border = '1px solid rgba(244, 63, 94, 0.4)';
+      errEl.style.color = '#fecdd3';
+      errEl.style.alignSelf = 'stretch';
+      errEl.innerHTML = `
+        <div class="chat-label" style="color: #fda4af;">
+          <span>⚠️ <strong>Conversation Notice</strong></span>
+        </div>
+        <div>${escapeHtml(message)}</div>
+      `;
+      chatBox.appendChild(errEl);
+      chatBox.scrollTo({ top: chatBox.scrollHeight, behavior: 'smooth' });
+    }
+
     // Start Live Conversation Simulation
     async function startConversation() {
       const btnStart = document.getElementById('btn-start');
@@ -1624,6 +1667,7 @@
       liveStatus.innerText = 'Initiating session...';
       chatBox.innerHTML = '';
       ratingBox.style.display = 'none';
+      personaBox.style.display = 'none';
 
       try {
         const pacingEl = document.getElementById('chat-pacing');
@@ -1634,26 +1678,40 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pacing: pacing })
         });
+        if (!res.ok) {
+          const msg = await extractApiError(
+            res,
+            "We couldn't start a new conversation right now. Please try again shortly."
+          );
+          throw new Error(msg);
+        }
         const data = await res.json();
+        if (data.status === 'ERROR' || !data.session_id || !data.persona) {
+          throw new Error(data.error || "We couldn't start a new conversation right now. Please try again shortly.");
+        }
         activeSessionId = data.session_id;
         if (data.pacing) {
           activeSessionPacing = data.pacing;
         }
 
         // Render persona
-        document.getElementById('p-name').innerText = data.persona.customer_name;
-        document.getElementById('p-product').innerText = data.persona.product;
-        document.getElementById('p-patience').innerText = data.persona.patience;
+        document.getElementById('p-name').innerText = data.persona.customer_name || '-';
+        document.getElementById('p-product').innerText = data.persona.product || '-';
+        document.getElementById('p-patience').innerText = data.persona.patience || '-';
         personaBox.style.display = 'flex';
 
         // Connect SSE stream
         connectStream(activeSessionId);
       } catch (err) {
-        liveStatus.innerText = 'Failed to start';
+        const friendlyMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))
+          ? err.message
+          : "We couldn't reach the server to start a conversation. Please check your connection and try again.";
+        liveStatus.innerText = 'Unable to start session';
         btnStart.disabled = false;
         btnEnd.disabled = true;
         liveDot.className = 'dot';
-        console.error(err);
+        appendChatError(friendlyMsg);
+        console.error('Error starting conversation:', err);
       }
     }
 
@@ -1674,7 +1732,7 @@
       msg.className = `chat-message ${isCustomer ? 'chat-customer' : 'chat-service'} typing-indicator`;
       msg.innerHTML = `
         <div class="chat-label">
-          <span>${isCustomer ? 'Customer' : 'Customer service'}: <strong>${name}</strong></span>
+          <span>${isCustomer ? 'Customer' : 'Customer service'}: <strong>${escapeHtml(name)}</strong></span>
           <span class="chat-meta">typing...</span>
         </div>
         <div class="typing-dots">
@@ -1698,6 +1756,9 @@
       const btnStart = document.getElementById('btn-start');
       const btnEnd = document.getElementById('btn-end');
       const liveDot = document.getElementById('live-dot');
+      let sessionClosed = false;
+      let sessionHadError = false;
+      let consecutivePollErrors = 0;
 
       // Reset tracking
       renderedEvents.clear();
@@ -1712,6 +1773,8 @@
       }
 
       function finishSession(statusMessage) {
+        if (sessionClosed) return;
+        sessionClosed = true;
         removeTypingIndicator();
         liveStatus.innerText = statusMessage;
         btnStart.disabled = false;
@@ -1732,7 +1795,7 @@
 
       function processEvent(eventType, d) {
         if (!d) return;
-        const eventKey = `${eventType}_${d.turn_index || ''}_${d.timestamp || ''}_${(d.text || d.status_text || '').substring(0, 15)}`;
+        const eventKey = `${eventType}_${d.turn_index || ''}_${d.timestamp || ''}_${(d.text || d.status_text || d.message || '').substring(0, 15)}`;
         if (renderedEvents.has(eventKey)) return;
         renderedEvents.add(eventKey);
 
@@ -1754,10 +1817,15 @@
           appendMessage('Customer service', 'Apex Support AI', d.text, 'chat-service', d.timestamp, d.tools_used);
         } else if (eventType === 'rating') {
           removeTypingIndicator();
-          showRating(d.rating, d.description, d.timestamp);
+          showRating(d.rating, d.description, d.timestamp, d.persisted, d.warning);
+        } else if (eventType === 'error') {
+          sessionHadError = true;
+          removeTypingIndicator();
+          appendChatError(d.message || 'The live conversation encountered an error. Please try starting a new conversation.');
+          finishSession('Session interrupted by error');
         } else if (eventType === 'complete') {
           removeTypingIndicator();
-          finishSession('Session completed');
+          finishSession(sessionHadError ? 'Session interrupted by error' : 'Session completed');
         } else if (eventType === 'aborted') {
           removeTypingIndicator();
           finishSession('Aborted by user');
@@ -1784,6 +1852,12 @@
           try { processEvent('rating', JSON.parse(e.data)); } catch (err) { console.error(err); }
         });
 
+        eventSource.addEventListener('error', (e) => {
+          if (e && e.data) {
+            try { processEvent('error', JSON.parse(e.data)); } catch (err) { console.error(err); }
+          }
+        });
+
         eventSource.addEventListener('complete', () => {
           processEvent('complete', { status: 'SUCCESS' });
         });
@@ -1793,7 +1867,7 @@
         });
 
         eventSource.onerror = (err) => {
-          // SSE temporary pause or reconnect: do not kill session, fallback polling is active
+          // SSE temporary pause or reconnect: polling channel handles delivery and error detection
           console.debug('SSE stream keep-alive or reconnecting...', err);
         };
       } catch (sseErr) {
@@ -1802,9 +1876,23 @@
 
       // 2. Secondary fallback channel: Polling every 1.2s to prevent freezing under any network condition
       pollInterval = setInterval(async () => {
+        if (sessionClosed) return;
         try {
           const pollRes = await fetch(`/api/conversation/poll/${sessionId}`);
-          if (!pollRes.ok) return;
+          if (!pollRes.ok) {
+            consecutivePollErrors++;
+            if (pollRes.status === 404 || consecutivePollErrors >= 3) {
+              const errMsg = await extractApiError(
+                pollRes,
+                'Lost connection to the live conversation session. Please start a new conversation.'
+              );
+              sessionHadError = true;
+              appendChatError(errMsg);
+              finishSession('Connection lost');
+            }
+            return;
+          }
+          consecutivePollErrors = 0;
           const pollData = await pollRes.json();
 
           if (pollData.events && Array.isArray(pollData.events)) {
@@ -1813,11 +1901,17 @@
             });
           }
 
-          if (pollData.is_finished) {
-            finishSession('Session completed');
+          if (pollData.is_finished && !sessionClosed) {
+            finishSession(sessionHadError ? 'Session interrupted by error' : 'Session completed');
           }
         } catch (pollErr) {
-          console.debug('Polling check note:', pollErr);
+          consecutivePollErrors++;
+          console.warn('Polling check error:', pollErr);
+          if (consecutivePollErrors >= 3) {
+            sessionHadError = true;
+            appendChatError('Lost connection to the server while streaming the conversation. Please check your connection and try again.');
+            finishSession('Connection lost');
+          }
         }
       }, 1200);
     }
@@ -1835,19 +1929,29 @@
 
       msg.innerHTML = `
         <div class="chat-label">
-          <span>${sender}: <strong>${name}</strong></span>
-          <span class="chat-meta">${meta}</span>
+          <span>${escapeHtml(sender)}: <strong>${escapeHtml(name)}</strong></span>
+          <span class="chat-meta">${escapeHtml(meta)}</span>
         </div>
-        <div>${text}</div>
+        <div>${escapeHtml(text)}</div>
       `;
       chatBox.appendChild(msg);
       chatBox.scrollTo({ top: chatBox.scrollHeight, behavior: 'smooth' });
     }
 
-    function showRating(rating, desc, timestamp) {
+    function showRating(rating, desc, timestamp, persisted = true, warning = '') {
       const box = document.getElementById('rating-box');
+      const titleEl = document.getElementById('rating-title');
       const stars = '★'.repeat(rating) + '☆'.repeat(5 - rating);
       document.getElementById('rating-stars').innerText = stars;
+      if (titleEl) {
+        if (persisted === false) {
+          titleEl.style.color = '#fb7185';
+          titleEl.innerText = warning || 'Customer Feedback Evaluated (Could Not Save to BigQuery)';
+        } else {
+          titleEl.style.color = '#fbbf24';
+          titleEl.innerText = 'Customer Feedback Persisted to BigQuery';
+        }
+      }
       let tsText = '';
       if (timestamp) {
         try {
@@ -1863,11 +1967,19 @@
     async function endConversation() {
       if (!activeSessionId) return;
       removeTypingIndicator();
-      document.getElementById('live-status-text').innerText = 'Aborting session...';
+      const liveStatus = document.getElementById('live-status-text');
+      liveStatus.innerText = 'Aborting session...';
       try {
-        await fetch(`/api/conversation/stop/${activeSessionId}`, { method: 'POST' });
+        const res = await fetch(`/api/conversation/stop/${activeSessionId}`, { method: 'POST' });
+        if (!res.ok) {
+          const msg = await extractApiError(res, 'Could not stop the conversation session.');
+          liveStatus.innerText = 'Abort failed';
+          appendChatError(msg);
+        }
       } catch (err) {
-        console.error(err);
+        console.error('Error stopping conversation:', err);
+        liveStatus.innerText = 'Abort failed';
+        appendChatError('Unable to reach the server to stop the conversation. Please try again.');
       }
     }
 
@@ -1888,10 +2000,17 @@
       try {
         const res = await fetch('/api/agent/instructions');
         if (!res.ok) {
-          throw new Error(`Server returned HTTP ${res.status}`);
+          const msg = await extractApiError(
+            res,
+            "We couldn't load the Customer Service Agent's instructions right now. Please try again."
+          );
+          throw new Error(msg);
         }
         const data = await res.json();
-        const instructions = data.instructions || 'No instructions found.';
+        if (data.status === 'ERROR' || !data.instructions) {
+          throw new Error(data.error || "We couldn't load the Customer Service Agent's instructions right now.");
+        }
+        const instructions = data.instructions;
 
         if (contentEl) contentEl.innerText = instructions;
         if (textEl) textEl.innerText = instructions;
@@ -1909,7 +2028,9 @@
         }
       } catch (err) {
         console.error('Error retrieving agent instructions:', err);
-        const errMsg = 'Failed to retrieve instructions from Customer Service Agent: ' + err.message;
+        const errMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))
+          ? err.message
+          : "We couldn't reach the server to retrieve the agent's instructions. Please try again.";
         if (contentEl) contentEl.innerText = errMsg;
         if (textEl) textEl.innerText = errMsg;
         if (statusBadge) {
@@ -1961,18 +2082,49 @@
 
     function openAuditorQueriesModal() {
       const modal = document.getElementById('auditor-queries-modal');
+      const listContainer = document.getElementById('auditor-queries-list');
       if (modal) modal.style.display = 'flex';
 
       if (!currentAuditorQueries || currentAuditorQueries.length === 0) {
+        if (listContainer) {
+          listContainer.innerHTML = `
+            <div style="text-align: center; color: #94a3b8; padding: 2rem 0;">
+              Loading BigQuery queries...
+            </div>
+          `;
+        }
         fetch('/api/auditor/queries')
-          .then(r => r.json())
+          .then(async r => {
+            if (!r.ok) {
+              const msg = await extractApiError(
+                r,
+                "We couldn't load the Auditor Agent's BigQuery queries right now. Please try again shortly."
+              );
+              throw new Error(msg);
+            }
+            const data = await r.json();
+            if (data.status === 'ERROR') {
+              throw new Error(data.error || "We couldn't load the Auditor Agent's BigQuery queries right now.");
+            }
+            return data;
+          })
           .then(data => {
             currentAuditorQueries = data.queries || [];
             renderAuditorQueries(activeAuditorQueryFilter);
           })
           .catch(err => {
             console.error('Error fetching auditor queries:', err);
-            renderAuditorQueries(activeAuditorQueryFilter);
+            const friendlyMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))
+              ? err.message
+              : "We couldn't reach the server to load the Auditor Agent's BigQuery queries. Please try again.";
+            if (listContainer) {
+              listContainer.innerHTML = `
+                <div style="background: rgba(244, 63, 94, 0.12); border: 1px solid rgba(244, 63, 94, 0.4); border-radius: 8px; padding: 1.25rem; color: #fecdd3; text-align: center;">
+                  <div style="font-weight: 600; color: #fda4af; margin-bottom: 0.35rem;">⚠️ Unable to Load BigQuery Queries</div>
+                  <div style="font-size: 0.85rem;">${escapeHtml(friendlyMsg)}</div>
+                </div>
+              `;
+            }
           });
       } else {
         renderAuditorQueries(activeAuditorQueryFilter);
@@ -2127,12 +2279,25 @@
     // Run Auditor Agent
     async function runAuditorAgent() {
       const btn = document.getElementById('btn-auditor');
+      const errBanner = document.getElementById('auditor-error-banner');
+      const errMsgEl = document.getElementById('auditor-error-message');
+      if (errBanner) errBanner.classList.remove('active');
       btn.disabled = true;
       btn.innerText = '⏳ Running Auditor Pipeline...';
 
       try {
         const res = await fetch('/api/auditor/run', { method: 'POST' });
+        if (!res.ok) {
+          const msg = await extractApiError(
+            res,
+            "The Auditor Agent couldn't complete the audit right now. Please try again in a moment."
+          );
+          throw new Error(msg);
+        }
         const report = await res.json();
+        if (report.status === 'ERROR') {
+          throw new Error(report.error || "The Auditor Agent couldn't complete the audit right now.");
+        }
 
         // Update queries state and enable button
         if (report.queries && report.queries.length > 0) {
@@ -2228,7 +2393,12 @@
         document.getElementById('auditor-okf-text').innerText = report.okf_rule_block;
         box.style.display = 'block';
       } catch (err) {
-        alert('Auditor pipeline error: ' + err);
+        console.error('Auditor pipeline error:', err);
+        const friendlyMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))
+          ? err.message
+          : "We couldn't reach the server to run the Auditor Agent. Please try again in a moment.";
+        if (errMsgEl) errMsgEl.innerText = friendlyMsg;
+        if (errBanner) errBanner.classList.add('active');
       } finally {
         btn.disabled = false;
         btn.innerText = '🔍 Run Auditor Agent';
@@ -2289,18 +2459,24 @@
         const ts = Date.now();
         const queryParam = forceRefresh ? `refresh=true&_=${ts}` : `_=${ts}`;
         const [sumRes, chartRes] = await Promise.all([
-          fetch(`/api/analytics/summary?${queryParam}`, { cache: 'no-store' }).then(r => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          fetch(`/api/analytics/summary?${queryParam}`, { cache: 'no-store' }).then(async r => {
+            if (!r.ok) {
+              const msg = await extractApiError(r, "We couldn't load the analytics summary right now. Please try refreshing.");
+              throw new Error(msg);
+            }
             return r.json();
           }),
-          fetch(`/api/analytics/charts?${queryParam}`, { cache: 'no-store' }).then(r => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          fetch(`/api/analytics/charts?${queryParam}`, { cache: 'no-store' }).then(async r => {
+            if (!r.ok) {
+              const msg = await extractApiError(r, "We couldn't load the analytics charts right now. Please try refreshing.");
+              throw new Error(msg);
+            }
             return r.json();
           })
         ]);
 
         if (sumRes.status === 'ERROR' || chartRes.status === 'ERROR') {
-          throw new Error(sumRes.error || chartRes.error || 'Server error loading analytics');
+          throw new Error(sumRes.error || chartRes.error || "We couldn't load the analytics data right now. Please try refreshing.");
         }
 
         analyticsDataCache = { summary: sumRes, charts: chartRes };
@@ -2320,7 +2496,10 @@
         console.error('Error loading analytics data:', err);
         if (errBanner) {
           const msgEl = document.getElementById('analytics-error-message');
-          if (msgEl) msgEl.innerText = `Failed to load BigQuery telemetry: ${err.message}`;
+          const friendlyMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))
+            ? err.message
+            : "We couldn't reach the server to load analytics telemetry. Please try refreshing.";
+          if (msgEl) msgEl.innerText = friendlyMsg;
           errBanner.classList.add('active');
         }
       } finally {
@@ -2648,9 +2827,9 @@
           chartSentiment = new Chart(ctxS, {
             type: 'doughnut',
             data: {
-              labels: [`Positive (${s.positive_pct}%)`, `Neutral (${s.neutral_pct}%)`, `Negative (${s.negative_pct}%)`],
+              labels: [`Positive (${s.positive_pct ?? 0}%)`, `Neutral (${s.neutral_pct ?? 0}%)`, `Negative (${s.negative_pct ?? 0}%)`],
               datasets: [{
-                data: [s.positive || 16, s.neutral || 3, s.negative || 4],
+                data: [s.positive ?? 0, s.neutral ?? 0, s.negative ?? 0],
                 backgroundColor: ['#10b981', '#f59e0b', '#f43f5e'],
                 borderWidth: 0
               }]
@@ -2679,7 +2858,7 @@
               labels: ['1 Star', '2 Stars', '3 Stars', '4 Stars', '5 Stars'],
               datasets: [{
                 label: 'Reviews Volume',
-                data: [sd['1_star'] || 0, sd['2_star'] || 4, sd['3_star'] || 3, sd['4_star'] || 8, sd['5_star'] || 8],
+                data: [sd['1_star'] ?? 0, sd['2_star'] ?? 0, sd['3_star'] ?? 0, sd['4_star'] ?? 0, sd['5_star'] ?? 0],
                 backgroundColor: ['#ef4444', '#f97316', '#f59e0b', '#3b82f6', '#10b981'],
                 borderRadius: 6
               }]
@@ -2721,11 +2900,17 @@
         const ts = Date.now();
         const url = forceRefresh ? `/api/customer-analysis/dashboard?refresh=true&_=${ts}` : `/api/customer-analysis/dashboard?_=${ts}`;
         const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const msg = await extractApiError(
+            res,
+            "We couldn't load the customer analysis dashboard right now. Please try refreshing."
+          );
+          throw new Error(msg);
+        }
         const data = await res.json();
 
         if (data.status === 'ERROR') {
-          throw new Error(data.error || 'Server error loading customer analysis');
+          throw new Error(data.error || "We couldn't load the customer analysis dashboard right now.");
         }
 
         customerAnalysisDataCache = data;
@@ -2734,10 +2919,10 @@
         // Update KPIs
         if (data.kpis) {
           const k = data.kpis;
-          document.getElementById('ca-kpi-csat').innerText = k.overall_csat != null ? k.overall_csat.toFixed(1) : '3.9';
-          document.getElementById('ca-kpi-positivity').innerText = k.sentiment_positivity_pct != null ? `${k.sentiment_positivity_pct}%` : '69.6%';
-          document.getElementById('ca-kpi-total').innerText = k.total_feedback_count != null ? k.total_feedback_count : '23';
-          document.getElementById('ca-kpi-returns').innerText = k.total_returns != null ? k.total_returns : '9';
+          document.getElementById('ca-kpi-csat').innerText = k.overall_csat != null ? Number(k.overall_csat).toFixed(1) : '-';
+          document.getElementById('ca-kpi-positivity').innerText = k.sentiment_positivity_pct != null ? `${k.sentiment_positivity_pct}%` : '-';
+          document.getElementById('ca-kpi-total').innerText = k.total_feedback_count != null ? k.total_feedback_count : '-';
+          document.getElementById('ca-kpi-returns').innerText = k.total_returns != null ? k.total_returns : '-';
         }
 
         const now = new Date();
@@ -2746,8 +2931,8 @@
         // Update SQL Trace
         if (data.executed_query) {
           const eq = data.executed_query;
-          document.getElementById('ca-sql-duration').innerText = `Duration: ${eq.duration_ms || 850}ms`;
-          document.getElementById('ca-sql-code').innerText = eq.sql || '-- BigQuery AI Pushdown Query';
+          document.getElementById('ca-sql-duration').innerText = eq.duration_ms != null ? `Duration: ${eq.duration_ms}ms` : 'Duration: -';
+          document.getElementById('ca-sql-code').innerText = eq.sql || '';
         }
 
         // Render Verbal Feedback Themes
@@ -2757,39 +2942,45 @@
 
           const praisesList = document.getElementById('ca-praises-list');
           if (praisesList) {
-            praisesList.innerHTML = praises.map(p => `
-              <div class="ca-pill ca-pill-praise">
-                <span>✓</span>
-                <span>${p}</span>
-              </div>
-            `).join('');
+            praisesList.innerHTML = praises.length > 0
+              ? praises.map(p => `
+                <div class="ca-pill ca-pill-praise">
+                  <span>✓</span>
+                  <span>${escapeHtml(p)}</span>
+                </div>
+              `).join('')
+              : '<div style="color: #64748b; font-size: 0.8rem; font-style: italic;">No customer praises recorded.</div>';
           }
 
           const complaintsList = document.getElementById('ca-complaints-list');
           if (complaintsList) {
-            complaintsList.innerHTML = complaints.map(c => `
-              <div class="ca-pill ca-pill-complaint">
-                <span>⚠</span>
-                <span>${c}</span>
-              </div>
-            `).join('');
+            complaintsList.innerHTML = complaints.length > 0
+              ? complaints.map(c => `
+                <div class="ca-pill ca-pill-complaint">
+                  <span>⚠</span>
+                  <span>${escapeHtml(c)}</span>
+                </div>
+              `).join('')
+              : '<div style="color: #64748b; font-size: 0.8rem; font-style: italic;">No customer complaints recorded.</div>';
           }
         }
 
         // Render Product Rating by Returns & Defects Table
-        if (data.product_ratings && data.product_ratings.length > 0) {
-          const tbody = document.getElementById('ca-product-table-body');
-          if (tbody) {
+        const tbody = document.getElementById('ca-product-table-body');
+        if (tbody) {
+          if (data.product_ratings && data.product_ratings.length > 0) {
             tbody.innerHTML = data.product_ratings.map(prod => `
               <tr>
-                <td><strong style="color: #f8fafc;">${prod.product}</strong></td>
-                <td><span class="badge" style="font-size: 0.72rem;">${prod.category}</span></td>
-                <td><span style="color: #fbbf24; font-weight: 600;">★ ${prod.avg_rating.toFixed(1)}</span></td>
+                <td><strong style="color: #f8fafc;">${escapeHtml(prod.product)}</strong></td>
+                <td><span class="badge" style="font-size: 0.72rem;">${escapeHtml(prod.category)}</span></td>
+                <td><span style="color: #fbbf24; font-weight: 600;">★ ${Number(prod.avg_rating).toFixed(1)}</span></td>
                 <td><span style="color: ${prod.return_count >= 5 ? '#f43f5e' : '#38bdf8'}; font-weight: 600;">${prod.return_count} returns</span></td>
                 <td><span class="badge" style="background: ${prod.defect_rate_pct > 6 ? 'rgba(244, 63, 94, 0.2)' : 'rgba(16, 185, 129, 0.15)'}; color: ${prod.defect_rate_pct > 6 ? '#fda4af' : '#6ee7b7'}; border-color: ${prod.defect_rate_pct > 6 ? 'rgba(244, 63, 94, 0.4)' : 'rgba(16, 185, 129, 0.3)'};">${prod.defect_rate_pct}%</span></td>
-                <td style="color: #cbd5e1; font-size: 0.8rem;">${prod.primary_defect}</td>
+                <td style="color: #cbd5e1; font-size: 0.8rem;">${escapeHtml(prod.primary_defect)}</td>
               </tr>
             `).join('');
+          } else {
+            tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #64748b; font-style: italic;">No product metrics available yet.</td></tr>';
           }
         }
 
@@ -2800,10 +2991,21 @@
         }
       } catch (err) {
         console.error('Error loading customer analysis dashboard:', err);
+        const friendlyMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))
+          ? err.message
+          : "We couldn't reach the server to load customer analysis. Please try refreshing.";
         if (errBanner) {
           const msgEl = document.getElementById('ca-error-message');
-          if (msgEl) msgEl.innerText = `Failed to load BigQuery AI customer analysis: ${err.message}`;
+          if (msgEl) msgEl.innerText = friendlyMsg;
           errBanner.classList.add('active');
+        }
+        if (!customerAnalysisLoaded) {
+          const praisesList = document.getElementById('ca-praises-list');
+          if (praisesList) praisesList.innerHTML = '<div style="color: #fda4af; font-size: 0.8rem;">Unable to load praises.</div>';
+          const complaintsList = document.getElementById('ca-complaints-list');
+          if (complaintsList) complaintsList.innerHTML = '<div style="color: #fda4af; font-size: 0.8rem;">Unable to load complaints.</div>';
+          const tbody = document.getElementById('ca-product-table-body');
+          if (tbody) tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: #fda4af;">Unable to load product metrics.</td></tr>';
         }
       } finally {
         customerAnalysisLoading = false;
@@ -3051,7 +3253,17 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ question: question, history: caConversationHistory })
         });
+        if (!res.ok) {
+          const msg = await extractApiError(
+            res,
+            "We couldn't process your analysis question right now. Please try again in a moment."
+          );
+          throw new Error(msg);
+        }
         const data = await res.json();
+        if (data.status === 'ERROR') {
+          throw new Error(data.error || "We couldn't process your analysis question right now.");
+        }
 
         // Update multi-turn history
         caConversationHistory.push({ role: 'user', content: question });
@@ -3067,7 +3279,10 @@
         renderAuditorTurn(data, question);
       } catch (err) {
         console.error('Error submitting customer analysis query:', err);
-        appendCaErrorTurn(err.message);
+        const friendlyMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))
+          ? err.message
+          : "We couldn't reach the server to process your analysis question. Please try again.";
+        appendCaErrorTurn(friendlyMsg);
       } finally {
         if (btnSubmit) btnSubmit.disabled = false;
         if (loading) loading.style.display = 'none';

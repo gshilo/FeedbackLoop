@@ -86,81 +86,66 @@ def ensure_gemini_api_key(project_id: str = PROJECT_ID) -> Optional[str]:
 ensure_gemini_api_key(PROJECT_ID)
 
 # =====================================================================
-# Lazy Local-Dev Agent Fallbacks (Used ONLY when *_AGENT_ID is unset)
+# User-Friendly Error Formatting & Agent Payload Error Detection
 # =====================================================================
-_FALLBACK_PERSONA_CATALOG: List[Dict[str, Any]] = [
-    {
-        "scenario_key": "refrigerator_defrost_22e",
-        "category": "Hardware Malfunction",
-        "name": "Marcus Vance",
-        "patience": "Low",
-        "tech_literacy": "Average",
-        "product": "Samsung Family Hub 4-Door Smart Refrigerator",
-        "issue": "My refrigerator has error code 22E on the display and the upper fan is making a grinding noise. Groceries are getting warm. I need a technician or a replacement right away.",
-        "order_id": "ORD-1002",
-        "opening": "Hi, my smart refrigerator is flashing error code 22E and making a loud grinding sound! My food is spoiling. Can you help me fix this or send a technician immediately?",
-        "expected_rating": 3,
-        "rating_feedback": "Technician booked for tomorrow, but agent made me jump through diagnostic hoops and refused emergency same-day dispatch while food spoiled.",
-    },
-    {
-        "scenario_key": "tv_earc_dropout",
-        "category": "Technical Setup & Compatibility",
-        "name": "Elena Rostova",
-        "patience": "High",
-        "tech_literacy": "Tech-savvy",
-        "product": "LG 65-inch C4 Series OLED evo 4K TV",
-        "issue": "Audio dropouts occur every 20 seconds over HDMI Port 2 eARC to my AV receiver, and 144Hz VRR causes black screens with my gaming PC. I need technical resolution or RMA.",
-        "order_id": "ORD-1001",
-        "opening": "Hello! My new LG C4 OLED has audio dropouts every 20 seconds through HDMI 2 eARC to my receiver, and 144Hz VRR causes intermittent black screens. Is this a defective board?",
-        "expected_rating": 5,
-        "rating_feedback": "Specialist knew the exact menu settings and EDID FreeSync quirks to fix eARC audio dropouts and 144Hz G-Sync. Thorough, highly competent technical support.",
-    },
-    {
-        "scenario_key": "washer_restocking_fee_dispute",
-        "category": "Return & Refund Dispute",
-        "name": "Sarah Jenkins",
-        "patience": "Moderate",
-        "tech_literacy": "Average",
-        "product": "LG Smart Front Load Washer",
-        "issue": "Washer did not fit through laundry doorway. Return email states I will be charged a 15% open-box restocking fee and $100 return freight deduction. I demand a 100% full refund.",
-        "order_id": "ORD-1004",
-        "opening": "I just received my return authorization for the washing machine that didn't fit our doorway, and your email says you are deducting a $150 restocking fee and $100 freight fee! I demand a full refund.",
-        "expected_rating": 3,
-        "rating_feedback": "Agent tried to hit me with a $250 restocking and freight fee. Had to threaten a chargeback before they agreed to waive it on an exchange.",
-    },
-]
-
-
-def _static_fallback_persona() -> Dict[str, Any]:
-    """Pure in-memory fallback persona (never imports agent modules or touches any database)."""
-    base = random.choice(_FALLBACK_PERSONA_CATALOG)
-    return {
-        "customer_id": random.randint(100000, 999999),
-        "customer_name": base["name"],
-        "category": base.get("category", "General Inquiry"),
-        "scenario_key": base.get("scenario_key", "default"),
-        "patience": base["patience"],
-        "tech_literacy": base["tech_literacy"],
-        "product": base["product"],
-        "issue": base["issue"],
-        "order_id": base["order_id"],
-        "opening": base["opening"],
-        "expected_rating": base.get("expected_rating", 4),
-        "rating_feedback": base.get("rating_feedback", "Completed support session."),
-        "created_at": time.time(),
-        "turns_count": 0,
+def _user_friendly_error(exc: Optional[Exception] = None, context: str = "request") -> str:
+    """Maps internal exceptions to clear, user-friendly messages without exposing raw stack traces or internals."""
+    context_messages = {
+        "instructions": "We couldn't load the Customer Service Agent's instructions right now. Please try again in a moment.",
+        "conversation_start": "We couldn't start a new conversation right now because the support agents are unavailable. Please try again shortly.",
+        "conversation": "The live conversation was interrupted due to a temporary service issue. Please start a new conversation to try again.",
+        "auditor_run": "The Auditor Agent couldn't complete the audit right now. Please try again in a moment.",
+        "auditor_queries": "We couldn't load the Auditor Agent's BigQuery queries right now. Please try again shortly.",
+        "customer_analysis_dashboard": "We couldn't load the customer analysis dashboard right now. Please try refreshing in a moment.",
+        "customer_analysis_query": "We couldn't process your analysis question right now. Please try again in a moment.",
+        "analytics_summary": "We couldn't load the analytics summary metrics right now. Please try refreshing in a moment.",
+        "analytics_charts": "We couldn't load the analytics charts right now. Please try refreshing in a moment.",
     }
+    base_msg = context_messages.get(
+        context,
+        "Something went wrong while processing your request. Please try again in a moment.",
+    )
+    if exc is not None:
+        msg_lower = str(exc).lower()
+        if "timeout" in msg_lower or "timed out" in msg_lower:
+            return f"The request timed out while waiting for the agent service. {base_msg}"
+        if "permission" in msg_lower or "unauthorized" in msg_lower or "forbidden" in msg_lower or "403" in msg_lower:
+            return "We couldn't complete this action due to a service authorization issue. Please contact an administrator."
+        if "quota" in msg_lower or "rate limit" in msg_lower or "429" in msg_lower or "resource exhausted" in msg_lower:
+            return "The AI service is currently busy due to high demand. Please wait a moment and try again."
+    return base_msg
 
 
+def _extract_payload_error(payload: Any, context: str = "request") -> Optional[str]:
+    """Detects structured error payloads returned by agents so they are surfaced rather than cached or treated as success."""
+    if not isinstance(payload, dict):
+        return None
+    status = str(payload.get("status", "")).upper()
+    if status == "ERROR":
+        logger.error(f"Downstream agent returned ERROR payload for {context}: {payload}")
+        user_msg = payload.get("user_message")
+        if isinstance(user_msg, str) and user_msg.strip():
+            return user_msg.strip()
+        return _user_friendly_error(context=context)
+    return None
+
+
+# =====================================================================
+# Lazy Local-Dev Agent Delegation (Used ONLY when *_AGENT_ID is unset)
+# =====================================================================
 def _local_generate_customer_persona() -> Dict[str, Any]:
-    """Local-dev fallback for customer persona generation; never imports customer_agent when CUSTOMER_AGENT_ID is set."""
-    if not CUSTOMER_AGENT_ID:
-        try:
-            from customer_agent.agent import generate_customer_persona as _gen_persona
-            return _gen_persona()
-        except Exception as e:
-            logger.warning(f"Local customer_agent persona fallback: {e}")
-    return _static_fallback_persona()
+    """Local-dev delegation for customer persona generation; strictly disabled when CUSTOMER_AGENT_ID is set."""
+    if CUSTOMER_AGENT_ID:
+        raise RuntimeError("Local customer persona generation is disabled when CUSTOMER_AGENT_ID is configured.")
+    try:
+        from customer_agent.agent import generate_customer_persona as _gen_persona
+        persona = _gen_persona()
+        if not isinstance(persona, dict) or not (persona.get("customer_name") or persona.get("product")):
+            raise RuntimeError("Local customer_agent returned an invalid persona.")
+        return persona
+    except Exception as e:
+        logger.error(f"Local customer_agent persona generation failed: {e}")
+        raise RuntimeError(f"Local customer persona generation failed: {e}") from e
 
 
 def _local_generate_customer_turn(
@@ -168,34 +153,36 @@ def _local_generate_customer_turn(
     persona: Dict[str, Any],
     last_service_message: str,
 ) -> str:
-    """Local-dev fallback for customer turns; never imports customer_agent when CUSTOMER_AGENT_ID is set."""
-    if not CUSTOMER_AGENT_ID:
-        try:
-            from customer_agent.agent import generate_customer_turn as _gen_turn
-            return _gen_turn(history, persona, last_service_message)
-        except Exception as e:
-            logger.warning(f"Local customer_agent turn fallback: {e}")
-    patience = persona.get("patience", "Moderate")
-    product = persona.get("product", "item")
-    if patience == "Low":
-        return f"I need this resolved today. I cannot keep waiting or troubleshooting my {product} indefinitely."
-    return f"Thank you for the update on my {product}. Please confirm the next steps and reference number."
+    """Local-dev delegation for customer turns; strictly disabled when CUSTOMER_AGENT_ID is set."""
+    if CUSTOMER_AGENT_ID:
+        raise RuntimeError("Local customer turn generation is disabled when CUSTOMER_AGENT_ID is configured.")
+    try:
+        from customer_agent.agent import generate_customer_turn as _gen_turn
+        reply = _gen_turn(history, persona, last_service_message)
+        if not reply or not str(reply).strip():
+            raise RuntimeError("Local customer_agent returned an empty turn.")
+        return str(reply)
+    except Exception as e:
+        logger.error(f"Local customer_agent turn generation failed: {e}")
+        raise RuntimeError(f"Local customer turn generation failed: {e}") from e
 
 
 def _local_evaluate_customer_experience(
     persona: Dict[str, Any],
     history: List[Dict[str, str]],
 ) -> Tuple[int, str]:
-    """Local-dev fallback for customer rating evaluation; never imports customer_agent when CUSTOMER_AGENT_ID is set."""
-    if not CUSTOMER_AGENT_ID:
-        try:
-            from customer_agent.agent import evaluate_customer_experience as _eval_exp
-            return _eval_exp(persona, history)
-        except Exception as e:
-            logger.info(f"Local customer_agent evaluation fallback: {e}")
-    return int(persona.get("expected_rating", 3)), str(
-        persona.get("rating_feedback", "Completed support session.")
-    )
+    """Local-dev delegation for customer rating evaluation; strictly disabled when CUSTOMER_AGENT_ID is set."""
+    if CUSTOMER_AGENT_ID:
+        raise RuntimeError("Local customer rating evaluation is disabled when CUSTOMER_AGENT_ID is configured.")
+    try:
+        from customer_agent.agent import evaluate_customer_experience as _eval_exp
+        rating, feedback = _eval_exp(persona, history)
+        if rating is None or not feedback:
+            raise RuntimeError("Local customer_agent returned an incomplete rating evaluation.")
+        return int(rating), str(feedback)
+    except Exception as e:
+        logger.error(f"Local customer_agent rating evaluation failed: {e}")
+        raise RuntimeError(f"Local customer rating evaluation failed: {e}") from e
 
 
 def _local_write_customer_rating(
@@ -456,43 +443,51 @@ def _initiate_customer_persona_via_agent(
     cust_user_id: str,
 ) -> Dict[str, Any]:
     """Delegates customer persona & opening turn generation to the deployed Customer Agent."""
-    if CUSTOMER_AGENT_ID and cust_session_id:
+    if CUSTOMER_AGENT_ID:
+        if not cust_session_id:
+            raise RuntimeError("Failed to create a Customer Agent session for persona generation.")
         engine = _get_agent_engine(CUSTOMER_AGENT_ID)
-        if engine is not None:
-            try:
-                prompt = (
-                    "Start a new customer support simulation session. "
-                    "Call your generate_customer_persona tool once to create your customer persona, "
-                    "then output ONLY your opening chat message as that customer (1 to 3 sentences, in character)."
+        if engine is None:
+            raise RuntimeError(f"Customer Agent Engine '{CUSTOMER_AGENT_ID}' is unavailable.")
+        try:
+            prompt = (
+                "Start a new customer support simulation session. "
+                "Call your generate_customer_persona tool once to create your customer persona, "
+                "then output ONLY your opening chat message as that customer (1 to 3 sentences, in character)."
+            )
+            text, _tools, _calls, responses = _extract_agent_engine_events(
+                engine.stream_query(
+                    user_id=cust_user_id,
+                    session_id=cust_session_id,
+                    message=prompt,
                 )
-                text, _tools, _calls, responses = _extract_agent_engine_events(
-                    engine.stream_query(
-                        user_id=cust_user_id,
-                        session_id=cust_session_id,
-                        message=prompt,
-                    )
+            )
+            persona: Optional[Dict[str, Any]] = None
+            for resp in responses:
+                if resp.get("name") == "generate_customer_persona":
+                    raw = resp.get("response")
+                    if isinstance(raw, dict):
+                        # ADK wraps dict returns either directly or under 'result'
+                        candidate = raw.get("result") if isinstance(raw.get("result"), dict) else raw
+                        if str(candidate.get("status", "")).upper() == "ERROR":
+                            raise RuntimeError(
+                                f"Customer Agent generate_customer_persona returned error: {candidate}"
+                            )
+                        if candidate.get("customer_name") or candidate.get("product"):
+                            persona = dict(candidate)
+                            break
+            if persona is not None:
+                if text and not persona.get("opening"):
+                    persona["opening"] = text
+                logger.info(
+                    f"[Customer Agent Engine] Generated persona: {persona.get('customer_name')} "
+                    f"({persona.get('category')} | {persona.get('product')})"
                 )
-                persona: Optional[Dict[str, Any]] = None
-                for resp in responses:
-                    if resp.get("name") == "generate_customer_persona":
-                        raw = resp.get("response")
-                        if isinstance(raw, dict):
-                            # ADK wraps dict returns either directly or under 'result'
-                            candidate = raw.get("result") if isinstance(raw.get("result"), dict) else raw
-                            if candidate.get("customer_name") or candidate.get("product"):
-                                persona = dict(candidate)
-                                break
-                if persona is not None:
-                    if text and not persona.get("opening"):
-                        persona["opening"] = text
-                    logger.info(
-                        f"[Customer Agent Engine] Generated persona: {persona.get('customer_name')} "
-                        f"({persona.get('category')} | {persona.get('product')})"
-                    )
-                    return persona
-                logger.warning("Customer Agent did not return a structured persona tool response; falling back.")
-            except Exception as e:
-                logger.error(f"Remote Customer Agent persona generation failed: {e}")
+                return persona
+            raise RuntimeError("Customer Agent did not return a structured persona tool response.")
+        except Exception as e:
+            logger.error(f"Remote Customer Agent persona generation failed: {e}")
+            raise
 
     return _local_generate_customer_persona()
 
@@ -506,34 +501,39 @@ def _execute_customer_turn(
 ) -> str:
     """Delegates the next simulated customer reply to the deployed Customer Agent."""
     cust_name = persona.get("customer_name") or persona.get("name", "Customer")
-    if CUSTOMER_AGENT_ID and cust_session_id:
+    if CUSTOMER_AGENT_ID:
+        if not cust_session_id:
+            raise RuntimeError("Customer Agent session is unavailable for customer turn.")
         engine = _get_agent_engine(CUSTOMER_AGENT_ID)
-        if engine is not None:
-            try:
-                prompt = (
-                    f"The ApexHome & Electro customer service representative just replied to you:\n"
-                    f"\"{service_text}\"\n\n"
-                    f"Respond naturally in character as {cust_name} (1 to 3 sentences maximum). "
-                    "Do not call any tools; just write your direct reply to customer service."
+        if engine is None:
+            raise RuntimeError(f"Customer Agent Engine '{CUSTOMER_AGENT_ID}' is unavailable.")
+        try:
+            prompt = (
+                f"The ApexHome & Electro customer service representative just replied to you:\n"
+                f"\"{service_text}\"\n\n"
+                f"Respond naturally in character as {cust_name} (1 to 3 sentences maximum). "
+                "Do not call any tools; just write your direct reply to customer service."
+            )
+            reply, _tools, _calls, _responses = _extract_agent_engine_events(
+                engine.stream_query(
+                    user_id=cust_user_id,
+                    session_id=cust_session_id,
+                    message=prompt,
                 )
-                reply, _tools, _calls, _responses = _extract_agent_engine_events(
-                    engine.stream_query(
-                        user_id=cust_user_id,
-                        session_id=cust_session_id,
-                        message=prompt,
-                    )
-                )
+            )
+            if reply:
+                reply = re.sub(
+                    r'^(Customer|Me|\b' + re.escape(cust_name) + r'\b):\s*',
+                    '',
+                    reply,
+                    flags=re.IGNORECASE,
+                ).strip('"').strip()
                 if reply:
-                    reply = re.sub(
-                        r'^(Customer|Me|\b' + re.escape(cust_name) + r'\b):\s*',
-                        '',
-                        reply,
-                        flags=re.IGNORECASE,
-                    ).strip('"').strip()
-                    if reply:
-                        return reply
-            except Exception as e:
-                logger.error(f"Remote Customer Agent turn failed: {e}")
+                    return reply
+            raise RuntimeError("Customer Agent Engine returned an empty customer turn.")
+        except Exception as e:
+            logger.error(f"Remote Customer Agent turn failed: {e}")
+            raise
 
     return _local_generate_customer_turn(history_snapshot, persona, service_text)
 
@@ -552,97 +552,89 @@ def _evaluate_and_persist_customer_rating(
     cust_id = int(persona.get("customer_id") or random.randint(100000, 999999))
     cust_name = str(persona.get("customer_name") or persona.get("name", "Customer"))
 
-    if CUSTOMER_AGENT_ID and cust_session_id:
+    if CUSTOMER_AGENT_ID:
+        if not cust_session_id:
+            raise RuntimeError("Customer Agent session is unavailable for rating evaluation.")
         engine = _get_agent_engine(CUSTOMER_AGENT_ID)
-        if engine is not None:
-            try:
-                abort_note = (
-                    "The conversation was ended early by the user before full resolution. "
-                    if aborted
-                    else "The conversation has now concluded. "
+        if engine is None:
+            raise RuntimeError(f"Customer Agent Engine '{CUSTOMER_AGENT_ID}' is unavailable.")
+        try:
+            abort_note = (
+                "The conversation was ended early by the user before full resolution. "
+                if aborted
+                else "The conversation has now concluded. "
+            )
+            prompt = (
+                f"{abort_note}"
+                f"Evaluate your overall customer support experience as {cust_name} (customer_id={cust_id}) "
+                "on a scale of 1 to 5 with a concise 1-2 sentence review description. "
+                f"You MUST call write_customer_rating_to_bigquery(customer_id={cust_id}, customer_name=\"{cust_name}\", "
+                "rating=<1-5>, description=<your review>) to save your rating to BigQuery. "
+                'Then return ONLY a JSON object: {"rating": <1-5>, "description": "<your review>"}.'
+            )
+            text, _tools, calls, responses = _extract_agent_engine_events(
+                engine.stream_query(
+                    user_id=cust_user_id,
+                    session_id=cust_session_id,
+                    message=prompt,
                 )
-                prompt = (
-                    f"{abort_note}"
-                    f"Evaluate your overall customer support experience as {cust_name} (customer_id={cust_id}) "
-                    "on a scale of 1 to 5 with a concise 1-2 sentence review description. "
-                    f"You MUST call write_customer_rating_to_bigquery(customer_id={cust_id}, customer_name=\"{cust_name}\", "
-                    "rating=<1-5>, description=<your review>) to save your rating to BigQuery. "
-                    'Then return ONLY a JSON object: {"rating": <1-5>, "description": "<your review>"}.'
-                )
-                text, _tools, calls, responses = _extract_agent_engine_events(
-                    engine.stream_query(
-                        user_id=cust_user_id,
-                        session_id=cust_session_id,
-                        message=prompt,
-                    )
-                )
-                rating: Optional[int] = None
-                description: str = ""
-                persisted = False
+            )
+            rating: Optional[int] = None
+            description: str = ""
+            persisted = False
 
-                for call in calls:
-                    if call.get("name") == "write_customer_rating_to_bigquery":
-                        args = call.get("args") or {}
-                        if args.get("rating") is not None:
-                            try:
-                                rating = max(1, min(5, int(args["rating"])))
-                            except (ValueError, TypeError):
-                                pass
-                        if args.get("description"):
-                            description = str(args["description"])
-
-                for resp in responses:
-                    if resp.get("name") == "write_customer_rating_to_bigquery":
-                        raw = resp.get("response")
-                        if isinstance(raw, dict):
-                            res_obj = raw.get("result") if isinstance(raw.get("result"), dict) else raw
-                            if res_obj.get("status") == "success":
-                                persisted = True
-                            row = res_obj.get("row")
-                            if isinstance(row, dict):
-                                if rating is None and row.get("rating") is not None:
-                                    rating = max(1, min(5, int(row["rating"])))
-                                if not description and row.get("description"):
-                                    description = str(row["description"])
-
-                if (rating is None or not description) and text:
-                    m = re.search(r'\{[^{}]*"rating"[^{}]*\}', text, flags=re.DOTALL)
-                    if m:
+            for call in calls:
+                if call.get("name") == "write_customer_rating_to_bigquery":
+                    args = call.get("args") or {}
+                    if args.get("rating") is not None:
                         try:
-                            parsed = json.loads(m.group(0))
-                            if rating is None and parsed.get("rating") is not None:
-                                rating = max(1, min(5, int(parsed["rating"])))
-                            if not description and parsed.get("description"):
-                                description = str(parsed["description"])
-                        except Exception:
+                            rating = max(1, min(5, int(args["rating"])))
+                        except (ValueError, TypeError):
                             pass
+                    if args.get("description"):
+                        description = str(args["description"])
 
-                if rating is not None and description:
-                    logger.info(
-                        f"[Customer Agent Engine] Evaluated rating={rating}/5 "
-                        f"(persisted_by_agent={persisted}) for {cust_name}"
-                    )
-                    return rating, description, persisted
-            except Exception as e:
-                logger.error(f"Remote Customer Agent rating evaluation failed: {e}")
+            for resp in responses:
+                if resp.get("name") == "write_customer_rating_to_bigquery":
+                    raw = resp.get("response")
+                    if isinstance(raw, dict):
+                        res_obj = raw.get("result") if isinstance(raw.get("result"), dict) else raw
+                        if str(res_obj.get("status", "")).lower() == "success":
+                            persisted = True
+                        elif str(res_obj.get("status", "")).lower() == "error":
+                            logger.error(f"Customer Agent BigQuery rating persistence failed: {res_obj}")
+                        row = res_obj.get("row")
+                        if isinstance(row, dict):
+                            if rating is None and row.get("rating") is not None:
+                                rating = max(1, min(5, int(row["rating"])))
+                            if not description and row.get("description"):
+                                description = str(row["description"])
 
-    if aborted:
-        return (
-            2,
-            f"Conversation ended early by user request for {persona.get('product', 'product')}.",
-            False,
-        )
+            if (rating is None or not description) and text:
+                m = re.search(r'\{[^{}]*"rating"[^{}]*\}', text, flags=re.DOTALL)
+                if m:
+                    try:
+                        parsed = json.loads(m.group(0))
+                        if rating is None and parsed.get("rating") is not None:
+                            rating = max(1, min(5, int(parsed["rating"])))
+                        if not description and parsed.get("description"):
+                            description = str(parsed["description"])
+                    except Exception:
+                        pass
 
-    try:
-        r, fb = _local_evaluate_customer_experience(persona, history)
-        if r is not None and fb:
-            return int(r), str(fb), False
-    except Exception as eval_err:
-        logger.info(f"Local evaluation fallback: {eval_err}")
+            if rating is not None and description:
+                logger.info(
+                    f"[Customer Agent Engine] Evaluated rating={rating}/5 "
+                    f"(persisted_by_agent={persisted}) for {cust_name}"
+                )
+                return rating, description, persisted
+            raise RuntimeError("Customer Agent did not return a valid rating and feedback description.")
+        except Exception as e:
+            logger.error(f"Remote Customer Agent rating evaluation failed: {e}")
+            raise
 
-    rating_fb = int(persona.get("expected_rating") or 3)
-    desc_fb = str(persona.get("rating_feedback") or "Completed support interaction.")
-    return rating_fb, desc_fb, False
+    r, fb = _local_evaluate_customer_experience(persona, history)
+    return int(r), str(fb), False
 
 
 def _execute_service_turn(
@@ -851,7 +843,7 @@ def _invoke_get_default_audit_queries() -> List[Dict[str, Any]]:
     aud_mod = _get_local_auditor_module()
     if aud_mod and hasattr(aud_mod, "get_default_audit_queries"):
         return aud_mod.get_default_audit_queries(PROJECT_ID)
-    return []
+    raise RuntimeError("Auditor Agent is unavailable for default audit queries.")
 
 
 def _invoke_customer_analysis_dashboard() -> Dict[str, Any]:
@@ -1019,6 +1011,8 @@ class PrewarmedDialogSlot:
         self.adk_user_id: Optional[str] = None
         self.turn2_text: Optional[str] = None
         self.turn2_tools: List[str] = []
+        self.error: Optional[Exception] = None
+        self.turn2_error: Optional[Exception] = None
         self.persona_ready = threading.Event()
         self.turn2_ready = threading.Event()
         self.is_building = True
@@ -1066,25 +1060,29 @@ def _populate_prewarm_slot(slot: PrewarmedDialogSlot) -> None:
             opening_text = slot.persona.get(
                 "opening", "Hello, I need assistance with an appliance I purchased."
             )
-            srv_text, srv_tools = _execute_service_turn(
-                adk_session_id=slot.adk_session_id,
-                adk_user_id=slot.adk_user_id,
-                last_customer_text=opening_text,
-                persona=slot.persona,
-                history=[{"role": "customer", "content": opening_text}],
-            )
-            slot.turn2_text = srv_text
-            slot.turn2_tools = srv_tools
-            slot.turn2_ready.set()
-            logger.info(
-                f"[Prewarm Pool] Slot {slot.slot_id} fully pre-warmed (Turn 1 + Turn 2) in {time.time() - t0:.2f}s "
-                f"(tools={srv_tools})"
-            )
+            try:
+                srv_text, srv_tools = _execute_service_turn(
+                    adk_session_id=slot.adk_session_id,
+                    adk_user_id=slot.adk_user_id,
+                    last_customer_text=opening_text,
+                    persona=slot.persona,
+                    history=[{"role": "customer", "content": opening_text}],
+                )
+                slot.turn2_text = srv_text
+                slot.turn2_tools = srv_tools
+            except Exception as turn2_err:
+                slot.turn2_error = turn2_err
+                logger.error(f"[Prewarm Pool] Slot {slot.slot_id} Turn 2 failed: {turn2_err}")
+            finally:
+                slot.turn2_ready.set()
+            if slot.turn2_error is None:
+                logger.info(
+                    f"[Prewarm Pool] Slot {slot.slot_id} fully pre-warmed (Turn 1 + Turn 2) in {time.time() - t0:.2f}s "
+                    f"(tools={slot.turn2_tools})"
+                )
         except Exception as e:
-            logger.warning(f"[Prewarm Pool] Error populating slot {slot.slot_id}: {e}")
-            if slot.persona is None:
-                slot.persona = _static_fallback_persona()
-                _register_order_for_persona(slot.persona)
+            slot.error = e
+            logger.error(f"[Prewarm Pool] Error populating slot {slot.slot_id}: {e}")
             slot.persona_ready.set()
             slot.turn2_ready.set()
         finally:
@@ -1094,8 +1092,11 @@ def _populate_prewarm_slot(slot: PrewarmedDialogSlot) -> None:
 def ensure_prewarm_pool(target_size: int = PREWARM_POOL_TARGET) -> None:
     """Ensures up to `target_size` pre-warmed dialog slots are ready or being built in the background."""
     with _PREWARM_LOCK:
-        # Remove any stale slots from an older generation
-        valid_slots = [s for s in PREWARM_POOL if s.generation == _PREWARM_GENERATION]
+        # Remove any stale or failed slots from an older generation
+        valid_slots = [
+            s for s in PREWARM_POOL
+            if s.generation == _PREWARM_GENERATION and s.error is None
+        ]
         PREWARM_POOL.clear()
         PREWARM_POOL.extend(valid_slots)
 
@@ -1125,9 +1126,12 @@ def invalidate_prewarm_pool() -> None:
 def get_prewarm_pool_status() -> Dict[str, Any]:
     """Returns current pre-warm pool readiness status."""
     with _PREWARM_LOCK:
-        valid = [s for s in PREWARM_POOL if s.generation == _PREWARM_GENERATION]
-        turn2_ready_count = sum(1 for s in valid if s.turn2_ready.is_set())
-        persona_ready_count = sum(1 for s in valid if s.persona_ready.is_set())
+        valid = [
+            s for s in PREWARM_POOL
+            if s.generation == _PREWARM_GENERATION and s.error is None
+        ]
+        turn2_ready_count = sum(1 for s in valid if s.turn2_ready.is_set() and s.turn2_text is not None)
+        persona_ready_count = sum(1 for s in valid if s.persona_ready.is_set() and s.persona is not None)
         total_slots = len(valid)
     return {
         "target_size": PREWARM_POOL_TARGET,
@@ -1144,13 +1148,16 @@ def acquire_prewarmed_slot() -> PrewarmedDialogSlot:
     chosen: Optional[PrewarmedDialogSlot] = None
 
     with _PREWARM_LOCK:
-        valid = [s for s in PREWARM_POOL if s.generation == _PREWARM_GENERATION]
+        valid = [
+            s for s in PREWARM_POOL
+            if s.generation == _PREWARM_GENERATION and s.error is None
+        ]
         PREWARM_POOL.clear()
         PREWARM_POOL.extend(valid)
 
         # 1. Prefer a slot where both Turn 1 and Turn 2 are completely ready
         for idx, s in enumerate(PREWARM_POOL):
-            if s.turn2_ready.is_set() and s.persona is not None:
+            if s.turn2_ready.is_set() and s.turn2_text is not None and s.persona is not None:
                 chosen = PREWARM_POOL.pop(idx)
                 break
 
@@ -1172,8 +1179,8 @@ def acquire_prewarmed_slot() -> PrewarmedDialogSlot:
     if chosen is not None and not chosen.persona_ready.is_set():
         chosen.persona_ready.wait(timeout=1.2)
 
-    # If no slot had a persona ready within 1.2s (e.g., instant cold start), delegate immediately
-    if chosen is None or chosen.persona is None:
+    # If no slot had a valid persona ready within 1.2s (e.g., instant cold start), delegate immediately
+    if chosen is None or chosen.error is not None or chosen.persona is None:
         slot_id = f"pw-fast-{int(time.time() * 1000)}"
         fast_slot = PrewarmedDialogSlot(slot_id=slot_id, generation=_PREWARM_GENERATION)
         fast_slot.cust_user_id = f"cust_{random.randint(100000, 999999)}"
@@ -1202,7 +1209,8 @@ def acquire_prewarmed_slot() -> PrewarmedDialogSlot:
                 fast_slot.turn2_text = srv_text
                 fast_slot.turn2_tools = srv_tools
             except Exception as e:
-                logger.warning(f"[Prewarm Pool] Fast slot Turn 2 failed: {e}")
+                fast_slot.turn2_error = e
+                logger.error(f"[Prewarm Pool] Fast slot Turn 2 failed: {e}")
             finally:
                 fast_slot.is_building = False
                 fast_slot.turn2_ready.set()
@@ -1441,7 +1449,7 @@ class SimulationSession:
                     self.prewarm_slot.turn2_ready.wait(timeout=35.0)
                     if self.prewarm_slot.turn2_text:
                         service_text = self.prewarm_slot.turn2_text
-                        tools = list(self.prewarm_slot.turn2_tools or ["search_product_catalog"])
+                        tools = list(self.prewarm_slot.turn2_tools or [])
 
                 if not service_text:
                     if prefetched_service_future is not None:
@@ -1664,15 +1672,18 @@ class SimulationSession:
             self._sleep_interruptible(rem_eval_delay)
 
             now_iso = datetime.now(timezone.utc).isoformat()
-            if not persisted_by_agent:
+            persisted = bool(persisted_by_agent)
+            persistence_warning: Optional[str] = None
+            if not persisted:
                 if CUSTOMER_AGENT_ID:
                     logger.warning(
                         f"Customer Agent did not confirm rating persistence for {cust_name}; "
                         "skipping direct local persistence because CUSTOMER_AGENT_ID is configured."
                     )
+                    persistence_warning = "Customer feedback was generated, but could not be saved to BigQuery."
                 else:
                     try:
-                        _local_write_customer_rating(
+                        persisted = _local_write_customer_rating(
                             customer_id=cust_id,
                             customer_name=cust_name,
                             rating=rating,
@@ -1680,18 +1691,22 @@ class SimulationSession:
                             timestamp=now_iso,
                             project_id=PROJECT_ID,
                         )
+                        if not persisted:
+                            persistence_warning = "Customer feedback was generated, but could not be saved to BigQuery."
                     except Exception as db_err:
-                        logger.warning(f"Local customer rating persistence note: {db_err}")
+                        logger.error(f"Local customer rating persistence failed: {db_err}")
+                        persistence_warning = "Customer feedback was generated, but could not be saved to BigQuery."
 
-            self.emit(
-                "rating",
-                {
-                    "customer_id": cust_id,
-                    "rating": rating,
-                    "description": description,
-                    "timestamp": now_iso,
-                },
-            )
+            rating_event: Dict[str, Any] = {
+                "customer_id": cust_id,
+                "rating": rating,
+                "description": description,
+                "timestamp": now_iso,
+                "persisted": persisted,
+            }
+            if persistence_warning:
+                rating_event["warning"] = persistence_warning
+            self.emit("rating", rating_event)
 
             if self.stop_requested.is_set():
                 self.emit("aborted", {"reason": "Terminated early by user"})
@@ -1703,62 +1718,16 @@ class SimulationSession:
         except Exception as e:
             logger.exception(f"Unexpected error in simulation loop {self.session_id}: {e}")
             self.emit(
-                "service_turn",
+                "error",
                 {
-                    "text": "Thank you for contacting ApexHome & Electro. Your ticket has been logged and our support team is actively assisting you.",
-                    "turn_index": 2,
+                    "status": "ERROR",
+                    "message": _user_friendly_error(e, context="conversation"),
                     "timestamp": time.time(),
-                    "tools_used": ["system_diagnostics"],
                 },
             )
-            self.emit(
-                "rating",
-                {
-                    "customer_id": self.persona.get("customer_id", 100001),
-                    "rating": 3,
-                    "description": "Session completed with system assistance.",
-                },
-            )
-            self.emit("complete", {"status": "SUCCESS"})
 
         finally:
             self.is_finished = True
-
-    def _evaluate_session(self) -> Tuple[int, str]:
-        """Evaluates customer interaction rating (1-5) and feedback description reflecting authentic user satisfaction."""
-        if self.stop_requested.is_set():
-            return (
-                2,
-                f"Conversation ended early by user request for {self.persona.get('product', 'product')}.",
-            )
-
-        # Try live evaluation via local fallback
-        try:
-            r, fb = _local_evaluate_customer_experience(self.persona, self.history)
-            if r is not None and fb:
-                return int(r), str(fb)
-        except Exception as eval_err:
-            logger.info(f"Live evaluation fallback: {eval_err}")
-
-        # Retrieve tailored rating and realistic feedback from persona
-        rating = self.persona.get("expected_rating")
-        feedback = self.persona.get("rating_feedback")
-
-        if rating is not None and feedback:
-            return int(rating), str(feedback)
-
-        # Fallback heuristic based on persona patience and problem category
-        patience = self.persona.get("patience", "Moderate")
-        category = self.persona.get("category", "")
-
-        if "Dispute" in category or "Payment" in category:
-            return 2, "Experienced bureaucratic delays and strict policy pushback before getting resolution."
-        elif patience == "Low":
-            return 3, "Resolution achieved after arguing through multiple diagnostic hoops and delays."
-        elif patience == "High":
-            return 5, "Highly knowledgeable specialist resolved complex technical problem effectively."
-        else:
-            return 4, "Resolved the issue thoroughly, though required significant customer effort."
 
 
 # =====================================================================
@@ -1816,15 +1785,19 @@ def get_customer_service_agent_instructions():
             instructions_text, okf_content = _call_customer_service_instructions_via_agent()
         else:
             cs_agent = _get_local_customer_service_module()
-            if cs_agent is not None:
-                if hasattr(cs_agent, "get_instructions"):
-                    instructions_text = cs_agent.get_instructions()
-                elif hasattr(cs_agent, "dynamic_instruction_provider"):
-                    instructions_text = cs_agent.dynamic_instruction_provider(None)
-                if hasattr(cs_agent, "fetch_okf_dynamic_context"):
-                    okf_content = cs_agent.fetch_okf_dynamic_context()
+            if cs_agent is None:
+                raise RuntimeError("Customer Service Agent is unavailable (CUSTOMER_SERVICE_AGENT_ID unset and local module not found).")
+            if hasattr(cs_agent, "get_instructions"):
+                instructions_text = cs_agent.get_instructions()
+            elif hasattr(cs_agent, "dynamic_instruction_provider"):
+                instructions_text = cs_agent.dynamic_instruction_provider(None)
+            if hasattr(cs_agent, "fetch_okf_dynamic_context"):
+                okf_content = cs_agent.fetch_okf_dynamic_context()
             if not okf_content and instructions_text:
                 okf_content = _extract_dynamic_okf_from_instructions(instructions_text)
+
+        if not instructions_text or not str(instructions_text).strip():
+            raise RuntimeError("Customer Service Agent returned empty instructions.")
 
         return jsonify({
             "status": "SUCCESS",
@@ -1834,47 +1807,56 @@ def get_customer_service_agent_instructions():
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
     except Exception as e:
-        logger.error(f"Error retrieving agent instructions: {e}")
+        logger.exception(f"Error retrieving agent instructions: {e}")
         return jsonify({
             "status": "ERROR",
-            "error": str(e),
-        }), 500
+            "error": _user_friendly_error(e, context="instructions"),
+        }), 503
 
 
 @app.route("/api/conversation/start", methods=["POST"])
 def start_conversation():
     """Initiates a new customer support simulation session using a pre-warmed dialog slot."""
-    data = request.get_json(silent=True) or {}
-    pacing = data.get("pacing", "human")
-    if pacing not in ("human", "relaxed", "fast", "turbo"):
-        pacing = "human"
+    try:
+        data = request.get_json(silent=True) or {}
+        pacing = data.get("pacing", "human")
+        if pacing not in ("human", "relaxed", "fast", "turbo"):
+            pacing = "human"
 
-    session_id = f"sim-{int(time.time())}-{random.randint(1000, 9999)}"
-    slot = acquire_prewarmed_slot()
-    persona = slot.persona
-    was_turn2_prewarmed = slot.turn2_ready.is_set()
+        session_id = f"sim-{int(time.time())}-{random.randint(1000, 9999)}"
+        slot = acquire_prewarmed_slot()
+        persona = slot.persona
+        if not persona:
+            raise RuntimeError("No customer persona available from Customer Agent.")
+        was_turn2_prewarmed = slot.turn2_ready.is_set() and slot.turn2_text is not None
 
-    session = SimulationSession(
-        session_id=session_id,
-        persona=persona,
-        pacing=pacing,
-        prewarm_slot=slot,
-    )
-    SESSIONS[session_id] = session
-    session.start()
+        session = SimulationSession(
+            session_id=session_id,
+            persona=persona,
+            pacing=pacing,
+            prewarm_slot=slot,
+        )
+        SESSIONS[session_id] = session
+        session.start()
 
-    logger.info(
-        f"Initiated new conversation session: {session_id} "
-        f"(pacing={pacing}, slot={slot.slot_id}, turn2_prewarmed={was_turn2_prewarmed})"
-    )
-    return jsonify({
-        "status": "STARTED",
-        "session_id": session_id,
-        "persona": persona,
-        "pacing": pacing,
-        "prewarmed": True,
-        "turn2_prewarmed": was_turn2_prewarmed,
-    })
+        logger.info(
+            f"Initiated new conversation session: {session_id} "
+            f"(pacing={pacing}, slot={slot.slot_id}, turn2_prewarmed={was_turn2_prewarmed})"
+        )
+        return jsonify({
+            "status": "STARTED",
+            "session_id": session_id,
+            "persona": persona,
+            "pacing": pacing,
+            "prewarmed": True,
+            "turn2_prewarmed": was_turn2_prewarmed,
+        })
+    except Exception as e:
+        logger.exception(f"Error starting conversation session: {e}")
+        return jsonify({
+            "status": "ERROR",
+            "error": _user_friendly_error(e, context="conversation_start"),
+        }), 503
 
 
 @app.route("/api/conversation/poll/<session_id>")
@@ -1882,7 +1864,7 @@ def poll_conversation(session_id: str):
     """Polling endpoint as fallback and sync mechanism for live turns."""
     session = SESSIONS.get(session_id)
     if not session:
-        return jsonify({"error": "Session not found"}), 404
+        return jsonify({"status": "ERROR", "error": "This conversation session was not found or has expired."}), 404
 
     with session._lock:
         events_copy = list(session.events_history)
@@ -1902,7 +1884,7 @@ def stream_conversation(session_id: str):
     """Server-Sent Events (SSE) streaming endpoint for live simulation turns."""
     session = SESSIONS.get(session_id)
     if not session:
-        return jsonify({"error": "Session not found"}), 404
+        return jsonify({"status": "ERROR", "error": "This conversation session was not found or has expired."}), 404
 
     def event_stream():
         import queue as q_mod
@@ -1935,7 +1917,14 @@ def stream_conversation(session_id: str):
                     break
             except GeneratorExit:
                 break
-            except Exception:
+            except Exception as stream_err:
+                logger.exception(f"Error in SSE stream for session {session_id}: {stream_err}")
+                err_payload = {
+                    "status": "ERROR",
+                    "message": _user_friendly_error(stream_err, context="conversation"),
+                    "timestamp": time.time(),
+                }
+                yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"
                 break
 
     return Response(
@@ -1955,7 +1944,7 @@ def stop_conversation(session_id: str):
     """Aborts an ongoing simulation session immediately."""
     session = SESSIONS.get(session_id)
     if not session:
-        return jsonify({"error": "Session not found"}), 404
+        return jsonify({"status": "ERROR", "error": "This conversation session was not found or has already ended."}), 404
 
     session.stop()
     return jsonify({"status": "ABORT_REQUESTED", "session_id": session_id})
@@ -1967,6 +1956,10 @@ def run_auditor():
     try:
         global LATEST_AUDIT_REPORT, LATEST_AUDITOR_QUERIES
         report = _invoke_run_audit_pipeline()
+        payload_err = _extract_payload_error(report, context="auditor_run")
+        if payload_err:
+            return jsonify({"status": "ERROR", "error": payload_err}), 502
+
         queries = report.get("queries")
         if not queries:
             queries = _invoke_get_default_audit_queries()
@@ -1988,8 +1981,8 @@ def run_auditor():
         threading.Thread(target=_refresh_after_audit, daemon=True, name="PostAuditPrewarmRefresh").start()
         return jsonify(report)
     except Exception as e:
-        logger.error(f"Error executing auditor pipeline: {e}")
-        return jsonify({"status": "ERROR", "error": str(e)}), 500
+        logger.exception(f"Error executing auditor pipeline: {e}")
+        return jsonify({"status": "ERROR", "error": _user_friendly_error(e, context="auditor_run")}), 500
 
 
 @app.route("/api/auditor/queries", methods=["GET"])
@@ -2007,8 +2000,8 @@ def get_auditor_queries():
             "queries": queries,
         })
     except Exception as e:
-        logger.error(f"Error retrieving auditor queries: {e}")
-        return jsonify({"status": "ERROR", "error": str(e)}), 500
+        logger.exception(f"Error retrieving auditor queries: {e}")
+        return jsonify({"status": "ERROR", "error": _user_friendly_error(e, context="auditor_queries")}), 500
 
 
 @app.route("/api/customer-analysis/dashboard", methods=["GET"])
@@ -2024,15 +2017,20 @@ def get_customer_analysis_dashboard():
 
     try:
         data = _invoke_customer_analysis_dashboard()
+        payload_err = _extract_payload_error(data, context="customer_analysis_dashboard")
+        if payload_err:
+            return jsonify({"status": "ERROR", "error": payload_err}), 502
+
         CUSTOMER_ANALYSIS_CACHE = data
         resp = jsonify(data)
         resp.headers["X-Cache"] = "MISS"
         return resp
     except Exception as e:
-        logger.error(f"Error computing customer analysis dashboard: {e}")
-        if CUSTOMER_ANALYSIS_CACHE is not None:
-            return jsonify(CUSTOMER_ANALYSIS_CACHE)
-        return jsonify({"status": "ERROR", "error": str(e)}), 500
+        logger.exception(f"Error computing customer analysis dashboard: {e}")
+        return jsonify({
+            "status": "ERROR",
+            "error": _user_friendly_error(e, context="customer_analysis_dashboard"),
+        }), 500
 
 
 @app.route("/api/customer-analysis/query", methods=["POST"])
@@ -2043,13 +2041,20 @@ def post_customer_analysis_query():
         question = req_json.get("question", "").strip()
         history = req_json.get("history", [])
         if not question:
-            return jsonify({"status": "ERROR", "error": "Question is required"}), 400
+            return jsonify({"status": "ERROR", "error": "Please enter a question to analyze."}), 400
 
         result = _invoke_customer_analysis_query(question, history=history)
+        payload_err = _extract_payload_error(result, context="customer_analysis_query")
+        if payload_err:
+            return jsonify({"status": "ERROR", "error": payload_err}), 502
+
         return jsonify(result)
     except Exception as e:
-        logger.error(f"Error handling customer analysis dynamic query: {e}")
-        return jsonify({"status": "ERROR", "error": str(e)}), 500
+        logger.exception(f"Error handling customer analysis dynamic query: {e}")
+        return jsonify({
+            "status": "ERROR",
+            "error": _user_friendly_error(e, context="customer_analysis_query"),
+        }), 500
 
 
 def prewarm_tab_caches():
@@ -2064,20 +2069,26 @@ def prewarm_tab_caches():
         global ANALYTICS_SUMMARY_CACHE, ANALYTICS_CHARTS_CACHE, CUSTOMER_ANALYSIS_CACHE
         logger.info("[Startup Warmup] Pre-warming background caches for Tab 2 & Tab 3 via Auditor Agent...")
         try:
-            ANALYTICS_SUMMARY_CACHE = _invoke_analytics_summary()
-            logger.info("[Startup Warmup] Analytics summary cache pre-warmed successfully.")
+            summary_data = _invoke_analytics_summary()
+            if not _extract_payload_error(summary_data, context="analytics_summary"):
+                ANALYTICS_SUMMARY_CACHE = summary_data
+                logger.info("[Startup Warmup] Analytics summary cache pre-warmed successfully.")
         except Exception as e:
             logger.warning(f"[Startup Warmup] Error pre-warming analytics summary: {e}")
 
         try:
-            ANALYTICS_CHARTS_CACHE = _invoke_analytics_charts()
-            logger.info("[Startup Warmup] Analytics charts cache pre-warmed successfully.")
+            charts_data = _invoke_analytics_charts()
+            if not _extract_payload_error(charts_data, context="analytics_charts"):
+                ANALYTICS_CHARTS_CACHE = charts_data
+                logger.info("[Startup Warmup] Analytics charts cache pre-warmed successfully.")
         except Exception as e:
             logger.warning(f"[Startup Warmup] Error pre-warming analytics charts: {e}")
 
         try:
-            CUSTOMER_ANALYSIS_CACHE = _invoke_customer_analysis_dashboard()
-            logger.info("[Startup Warmup] Customer analysis cache pre-warmed successfully.")
+            ca_data = _invoke_customer_analysis_dashboard()
+            if not _extract_payload_error(ca_data, context="customer_analysis_dashboard"):
+                CUSTOMER_ANALYSIS_CACHE = ca_data
+                logger.info("[Startup Warmup] Customer analysis cache pre-warmed successfully.")
         except Exception as e:
             logger.warning(f"[Startup Warmup] Error pre-warming customer analysis: {e}")
 
@@ -2101,18 +2112,21 @@ def analytics_summary():
 
     try:
         data = _invoke_analytics_summary()
+        payload_err = _extract_payload_error(data, context="analytics_summary")
+        if payload_err:
+            return jsonify({"status": "ERROR", "error": payload_err}), 502
+
         ANALYTICS_SUMMARY_CACHE = data
         resp = jsonify(data)
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         resp.headers["X-Cache"] = "MISS"
         return resp
     except Exception as e:
-        logger.error(f"Error computing analytics summary: {e}")
-        if ANALYTICS_SUMMARY_CACHE is not None:
-            resp = jsonify(ANALYTICS_SUMMARY_CACHE)
-            resp.headers["X-Cache"] = "HIT-FALLBACK"
-            return resp
-        return jsonify({"status": "ERROR", "error": str(e)}), 500
+        logger.exception(f"Error computing analytics summary: {e}")
+        return jsonify({
+            "status": "ERROR",
+            "error": _user_friendly_error(e, context="analytics_summary"),
+        }), 500
 
 
 @app.route("/api/analytics/charts")
@@ -2129,18 +2143,21 @@ def analytics_charts():
 
     try:
         data = _invoke_analytics_charts()
+        payload_err = _extract_payload_error(data, context="analytics_charts")
+        if payload_err:
+            return jsonify({"status": "ERROR", "error": payload_err}), 502
+
         ANALYTICS_CHARTS_CACHE = data
         resp = jsonify(data)
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         resp.headers["X-Cache"] = "MISS"
         return resp
     except Exception as e:
-        logger.error(f"Error computing analytics charts: {e}")
-        if ANALYTICS_CHARTS_CACHE is not None:
-            resp = jsonify(ANALYTICS_CHARTS_CACHE)
-            resp.headers["X-Cache"] = "HIT-FALLBACK"
-            return resp
-        return jsonify({"status": "ERROR", "error": str(e)}), 500
+        logger.exception(f"Error computing analytics charts: {e}")
+        return jsonify({
+            "status": "ERROR",
+            "error": _user_friendly_error(e, context="analytics_charts"),
+        }), 500
 
 
 # Start the background cache warmup daemon on server startup
