@@ -21,17 +21,11 @@ export PROJECT_ID="$(gcloud config get-value project 2>/dev/null)"
 
 export REGION="us-central1"
 export BQ_LOCATION="US"
-export ALLOYDB_PASSWORD="ChangeMeAlloyDB123!"
 export GEMINI_API_KEY="AIzaSy..."
-export GITHUB_PAT="ghp_..."
+export GITHUB_DEPLOY_KEY_FILE="${HOME}/.ssh/experthub_deploy_key"
 
-export ALLOYDB_CLUSTER="apex"
-export ALLOYDB_INSTANCE="apex"
-export ALLOYDB_DATABASE="apex"
 export ARTIFACT_REPO="experthub-repo"
 export FRONTEND_SERVICE="experthub-frontend"
-export OKF_BUCKET_NAME="instructions91"
-export OKF_BUCKET_LOCATION="US"
 
 
 # ==============================================================================
@@ -48,7 +42,6 @@ echo "Project Number: ${PROJECT_NUMBER}"
 # Define service account email addresses for subsequent IAM bindings
 export COMPUTE_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 export RE_SA="service-${PROJECT_NUMBER}@gcp-sa-aiplatform-re.iam.gserviceaccount.com"
-export BQ_CONN_SA="service-${PROJECT_NUMBER}@gcp-sa-bigqueryconnection.iam.gserviceaccount.com"
 
 
 # ==============================================================================
@@ -61,7 +54,6 @@ gcloud services enable \
   secretmanager.googleapis.com \
   bigquery.googleapis.com \
   bigqueryconnection.googleapis.com \
-  alloydb.googleapis.com \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   compute.googleapis.com \
@@ -78,7 +70,6 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${COMPUTE_SA}" --role="roles/bigquery.dataEditor"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${COMPUTE_SA}" --role="roles/bigquery.jobUser"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${COMPUTE_SA}" --role="roles/aiplatform.user"
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${COMPUTE_SA}" --role="roles/alloydb.client"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${COMPUTE_SA}" --role="roles/run.invoker"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${COMPUTE_SA}" --role="roles/storage.objectAdmin"
 
@@ -87,132 +78,64 @@ gcloud beta services identity create --service=aiplatform.googleapis.com --proje
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${RE_SA}" --role="roles/bigquery.dataEditor"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${RE_SA}" --role="roles/bigquery.jobUser"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${RE_SA}" --role="roles/secretmanager.secretAccessor"
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${RE_SA}" --role="roles/alloydb.client"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${RE_SA}" --role="roles/storage.objectAdmin"
-
-# Initialize BigQuery Connection service agent and grant alloydb.client role
-gcloud beta services identity create --service=bigqueryconnection.googleapis.com --project="${PROJECT_ID}"
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${BQ_CONN_SA}" --role="roles/alloydb.client"
 
 
 # ==============================================================================
 # STEP 4: Create Cloud Secret Manager Secrets
 # ==============================================================================
 
-# Create Gemini API Key secret
-echo -n "${GEMINI_API_KEY}" | gcloud secrets create gemini-api-key --data-file=- --replication-policy="automatic" --project="${PROJECT_ID}"
+# Create Gemini API Key secret (if not already created)
+gcloud secrets describe gemini-api-key --project="${PROJECT_ID}" >/dev/null 2>&1 || \
+  echo -n "${GEMINI_API_KEY}" | gcloud secrets create gemini-api-key --data-file=- --replication-policy="automatic" --project="${PROJECT_ID}"
 
-# Create GitHub Personal Access Token secret
-echo -n "${GITHUB_PAT}" | gcloud secrets create github-pat --data-file=- --replication-policy="automatic" --project="${PROJECT_ID}"
+# Create GitHub SSH Deploy Key secret (used for gshilo/experthub_context OKF sync)
+# Ensure ${GITHUB_DEPLOY_KEY_FILE} points to your private ed25519 deploy key and its
+# public key is added with write access in GitHub Repo Settings -> Deploy keys.
+if ! gcloud secrets describe github-deploy-key --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  gcloud secrets create github-deploy-key --data-file="${GITHUB_DEPLOY_KEY_FILE}" --replication-policy="automatic" --project="${PROJECT_ID}"
+else
+  echo "Secret 'github-deploy-key' already exists in project ${PROJECT_ID}."
+fi
 
-# Grant access on secrets to Compute Service Account
+# Grant access on secrets to Compute and Reasoning Engine Service Accounts
 gcloud secrets add-iam-policy-binding gemini-api-key --member="serviceAccount:${COMPUTE_SA}" --role="roles/secretmanager.secretAccessor" --project="${PROJECT_ID}"
-gcloud secrets add-iam-policy-binding github-pat --member="serviceAccount:${COMPUTE_SA}" --role="roles/secretmanager.secretAccessor" --project="${PROJECT_ID}"
+gcloud secrets add-iam-policy-binding github-deploy-key --member="serviceAccount:${COMPUTE_SA}" --role="roles/secretmanager.secretAccessor" --project="${PROJECT_ID}"
+gcloud secrets add-iam-policy-binding github-deploy-key --member="serviceAccount:${RE_SA}" --role="roles/secretmanager.secretAccessor" --project="${PROJECT_ID}"
 
 
 # ==============================================================================
-# STEP 4B: Create Google Cloud Storage Bucket for OKF Dynamic Context
+# STEP 5: Provision BigQuery Datasets, Native Ratings Table & Connections
 # ==============================================================================
 
-# Create Google Cloud Storage bucket for dynamic_context.md in location US
-gcloud storage buckets create "gs://${OKF_BUCKET_NAME}" \
-  --project="${PROJECT_ID}" \
-  --location="${OKF_BUCKET_LOCATION}" \
-  --uniform-bucket-level-access 2>/dev/null || echo "Bucket gs://${OKF_BUCKET_NAME} already exists."
+# 1. Create Datasets (if not already present)
+bq show --project_id="${PROJECT_ID}" demo >/dev/null 2>&1 || \
+  bq mk -d --location="${BQ_LOCATION}" --project_id="${PROJECT_ID}" demo
+bq show --project_id="${PROJECT_ID}" agent_telemetry >/dev/null 2>&1 || \
+  bq mk -d --location="${BQ_LOCATION}" --project_id="${PROJECT_ID}" agent_telemetry
 
-# Ensure Compute and Reasoning Engine service accounts have objectAdmin permissions on the bucket
-gcloud storage buckets add-iam-policy-binding "gs://${OKF_BUCKET_NAME}" \
-  --member="serviceAccount:${COMPUTE_SA}" \
-  --role="roles/storage.objectAdmin"
+# 2. Create Native BigQuery Customer Ratings Table (if not already present)
+bq show --project_id="${PROJECT_ID}" demo.customer_ratings >/dev/null 2>&1 || \
+  bq mk --table \
+    --project_id="${PROJECT_ID}" \
+    demo.customer_ratings \
+    customer_id:INTEGER,customer_name:STRING,description:STRING,rating:INTEGER,timestamp:DATETIME
 
-gcloud storage buckets add-iam-policy-binding "gs://${OKF_BUCKET_NAME}" \
-  --member="serviceAccount:${RE_SA}" \
-  --role="roles/storage.objectAdmin"
-
-
-# ==============================================================================
-# STEP 5: Provision AlloyDB Cluster, Instance & Database
-# ==============================================================================
-
-# 1. Create AlloyDB Cluster (takes ~5-10 minutes)
-gcloud alloydb clusters create "${ALLOYDB_CLUSTER}" \
-  --region="${REGION}" \
-  --password="${ALLOYDB_PASSWORD}" \
-  --enable-private-service-connect \
-  --project="${PROJECT_ID}"
-
-# 2. Create AlloyDB Primary Instance (takes ~5-10 minutes)
-gcloud alloydb instances create "${ALLOYDB_INSTANCE}" \
-  --cluster="${ALLOYDB_CLUSTER}" \
-  --region="${REGION}" \
-  --instance-type="PRIMARY" \
-  --cpu-count=2 \
-  --allowed-psc-projects="${PROJECT_NUMBER}" \
-  --database-flags="alloydb.iam_authentication=on" \
-  --ssl-mode="ENCRYPTED_ONLY" \
-  --project="${PROJECT_ID}"
-
-# ------------------------------------------------------------------------------
-# TABLE INITIALIZATION IN GOOGLE CLOUD CONSOLE / ALLOYDB STUDIO:
-# Navigate to: Google Cloud Console -> AlloyDB -> Clusters -> apex -> apex instance -> AlloyDB Studio
-# Authenticate using user: postgres and your $ALLOYDB_PASSWORD, select database 'apex',
-# and execute the following SQL statement:
-#
-# CREATE TABLE IF NOT EXISTS customer_ratings (
-#     customer_id BIGINT NOT NULL,
-#     customer_name TEXT NOT NULL,
-#     rating INTEGER NOT NULL,
-#     description TEXT NOT NULL,
-#     timestamp TIMESTAMPTZ
-# );
-# GRANT ALL PRIVILEGES ON SCHEMA public TO PUBLIC;
-# GRANT ALL PRIVILEGES ON TABLE customer_ratings TO PUBLIC;
-# ------------------------------------------------------------------------------
-
-
-# ==============================================================================
-# STEP 6: Provision BigQuery Datasets, Connections & Federated Views
-# ==============================================================================
-
-# 1. Create Datasets
-bq mk -d --location="${BQ_LOCATION}" --project_id="${PROJECT_ID}" demo
-bq mk -d --location="${BQ_LOCATION}" --project_id="${PROJECT_ID}" agent_telemetry
-
-# 2. Create BigQuery Cloud Resource Connection for Vertex AI (Gemini)
+# 3. Create BigQuery Cloud Resource Connection for Vertex AI (Gemini)
 bq mk --connection \
   --location="${BQ_LOCATION}" \
   --project_id="${PROJECT_ID}" \
   --connection_type=CLOUD_RESOURCE \
   gemini
 
-# 3. Retrieve Vertex AI Connection Service Account and grant aiplatform.user role
+# 4. Retrieve Vertex AI Connection Service Account and grant aiplatform.user role
 export BQ_VERTEX_SA="$(bq show --format=prettyjson --connection --location=${BQ_LOCATION} ${PROJECT_ID}.${BQ_LOCATION}.gemini | grep 'serviceAccountId' | head -1 | cut -d '\"' -f 4)"
 echo "Vertex AI Connection SA: ${BQ_VERTEX_SA}"
 gcloud projects add-iam-policy-binding "${PROJECT_ID}" --member="serviceAccount:${BQ_VERTEX_SA}" --role="roles/aiplatform.user"
 
-# 4. Create BigQuery Connection to AlloyDB
-export ALLOYDB_RESOURCE="//alloydb.googleapis.com/projects/${PROJECT_ID}/locations/${REGION}/clusters/${ALLOYDB_CLUSTER}/instances/${ALLOYDB_INSTANCE}"
-export ACCESS_TOKEN="$(gcloud auth print-access-token)"
-
-curl -X POST "https://bigqueryconnection.googleapis.com/v1/projects/${PROJECT_ID}/locations/${BQ_LOCATION}/connections?connectionId=alloydb" \
-  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d "{\"friendlyName\":\"alloydb\",\"connectorConfiguration\":{\"connectorId\":\"google-alloydb\",\"asset\":{\"googleCloudResource\":\"${ALLOYDB_RESOURCE}\",\"database\":\"postgres\"},\"authentication\":{\"usernamePassword\":{\"username\":\"postgres\",\"password\":{\"plaintext\":\"${ALLOYDB_PASSWORD}\"}}}}}"
-
-# 5. Create BigQuery Federated Views pointing to AlloyDB
-bq mk --use_legacy_sql=false \
-  --view="SELECT * FROM EXTERNAL_QUERY(\"projects/${PROJECT_ID}/locations/${BQ_LOCATION}/connections/alloydb\", \"SELECT * FROM customer_ratings;\")" \
-  --project_id="${PROJECT_ID}" \
-  demo.customer_ratings
-
-bq mk --use_legacy_sql=false \
-  --view="SELECT * FROM EXTERNAL_QUERY(\"projects/${PROJECT_ID}/locations/${BQ_LOCATION}/connections/alloydb\", \"SELECT * FROM customer_ratings;\")" \
-  --project_id="${PROJECT_ID}" \
-  demo.customer_reviews
-
 
 # ==============================================================================
-# STEP 7: Prepare Python Virtual Environment
+# STEP 6: Prepare Python Virtual Environment
 # ==============================================================================
 
 python3 -m venv .venv
@@ -226,7 +149,7 @@ pip install -r frontend/requirements.txt
 
 
 # ==============================================================================
-# STEP 8: Deploy Agents to Vertex AI Agent Engine
+# STEP 7: Deploy Agents to Vertex AI Agent Engine
 # ==============================================================================
 
 # Deploy Customer Service Agent
@@ -240,7 +163,7 @@ python auditor_agent/deploy.py --project="${PROJECT_ID}" --region="${REGION}" --
 
 
 # ==============================================================================
-# STEP 9: Build and Deploy Frontend Web App to Cloud Run
+# STEP 8: Build and Deploy Frontend Web App to Cloud Run
 # ==============================================================================
 
 gcloud run deploy "${FRONTEND_SERVICE}" \
@@ -253,7 +176,7 @@ gcloud run deploy "${FRONTEND_SERVICE}" \
   --cpu=1 \
   --memory=512Mi \
   --timeout=300s \
-  --set-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GCP_REGION=${REGION},BQ_LOCATION=${BQ_LOCATION},OKF_BUCKET_NAME=${OKF_BUCKET_NAME},OKF_BUCKET_LOCATION=${OKF_BUCKET_LOCATION},GITHUB_SECRET_NAME=github-pat"
+  --set-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT_ID},GCP_REGION=${REGION},BQ_LOCATION=${BQ_LOCATION},GITHUB_DEPLOY_KEY_SECRET_NAME=github-deploy-key"
 
 # Retrieve and print the deployed web application URL
 gcloud run services describe "${FRONTEND_SERVICE}" --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.url)"
