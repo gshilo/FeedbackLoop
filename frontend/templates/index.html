@@ -2193,7 +2193,9 @@
         const queryIdx = currentAuditorQueries.indexOf(q);
         const statusBadge = q.status === 'SUCCESS'
           ? `<span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #34d399; border-color: rgba(16, 185, 129, 0.3);">✓ ${q.duration_ms ? q.duration_ms + 'ms' : 'Executed'}</span>`
-          : `<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border-color: rgba(239, 68, 68, 0.3);">✕ Failed</span>`;
+          : q.status === 'NOT_RUN'
+            ? `<span class="badge" style="background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.3);">○ Not yet run</span>`
+            : `<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border-color: rgba(239, 68, 68, 0.3);">✕ Failed</span>`;
 
         const aiTags = (q.ai_functions || []).map(fn => `<span class="query-tag" style="color: #c084fc; border-color: rgba(168, 85, 247, 0.3);"><strong style="color: #a855f7;">AI:</strong> ${escapeHtml(fn)}</span>`).join(' ');
         const tableTags = (q.tables_referenced || []).map(tb => `<span class="query-tag" style="color: #93c5fd;"><strong style="color: #60a5fa;">TABLE:</strong> ${escapeHtml(tb)}</span>`).join(' ');
@@ -2296,7 +2298,12 @@
         }
         const report = await res.json();
         if (report.status === 'ERROR') {
-          throw new Error(report.error || "The Auditor Agent couldn't complete the audit right now.");
+          throw new Error(report.user_message || report.error || "The Auditor Agent couldn't complete the audit right now.");
+        }
+        if (report.status === 'PARTIAL_ERROR') {
+          const partialMsg = report.user_message || report.error || 'The Auditor Agent completed with partial errors. Some results may be incomplete.';
+          if (errMsgEl) errMsgEl.innerText = partialMsg;
+          if (errBanner) errBanner.classList.add('active');
         }
 
         // Update queries state and enable button
@@ -2476,11 +2483,23 @@
         ]);
 
         if (sumRes.status === 'ERROR' || chartRes.status === 'ERROR') {
-          throw new Error(sumRes.error || chartRes.error || "We couldn't load the analytics data right now. Please try refreshing.");
+          throw new Error(sumRes.user_message || sumRes.error || chartRes.user_message || chartRes.error || "We couldn't load the analytics data right now. Please try refreshing.");
         }
 
-        analyticsDataCache = { summary: sumRes, charts: chartRes };
-        analyticsLoaded = true;
+        const isPartial = (sumRes.status === 'PARTIAL_ERROR' || chartRes.status === 'PARTIAL_ERROR');
+        if (isPartial && errBanner) {
+          const msgEl = document.getElementById('analytics-error-message');
+          const partialMsg = (sumRes.status === 'PARTIAL_ERROR' && (sumRes.user_message || sumRes.error))
+            || (chartRes.status === 'PARTIAL_ERROR' && (chartRes.user_message || chartRes.error))
+            || 'Some analytics metrics could not be loaded right now. Partial results are shown below.';
+          if (msgEl) msgEl.innerText = partialMsg;
+          errBanner.classList.add('active');
+        }
+
+        if (!isPartial) {
+          analyticsDataCache = { summary: sumRes, charts: chartRes };
+          analyticsLoaded = true;
+        }
 
         // Update KPIs
         if (sumRes.total_sessions !== undefined) document.getElementById('kpi-sessions').innerText = sumRes.total_sessions;
@@ -2910,11 +2929,20 @@
         const data = await res.json();
 
         if (data.status === 'ERROR') {
-          throw new Error(data.error || "We couldn't load the customer analysis dashboard right now.");
+          throw new Error(data.user_message || data.error || "We couldn't load the customer analysis dashboard right now.");
         }
 
-        customerAnalysisDataCache = data;
-        customerAnalysisLoaded = true;
+        const isPartial = (data.status === 'PARTIAL_ERROR');
+        if (isPartial && errBanner) {
+          const msgEl = document.getElementById('ca-error-message');
+          if (msgEl) msgEl.innerText = data.user_message || data.error || 'Some customer analysis metrics could not be loaded right now. Partial results are shown below.';
+          errBanner.classList.add('active');
+        }
+
+        if (!isPartial) {
+          customerAnalysisDataCache = data;
+          customerAnalysisLoaded = true;
+        }
 
         // Update KPIs
         if (data.kpis) {
@@ -3262,7 +3290,7 @@
         }
         const data = await res.json();
         if (data.status === 'ERROR') {
-          throw new Error(data.error || "We couldn't process your analysis question right now.");
+          throw new Error(data.user_message || data.error || "We couldn't process your analysis question right now.");
         }
 
         // Update multi-turn history
@@ -3277,6 +3305,12 @@
 
         // Render Auditor Turn in Feed
         renderAuditorTurn(data, question);
+
+        if (data.status === 'PARTIAL_ERROR') {
+          appendCaErrorTurn(
+            data.user_message || data.error || 'Part of your analysis could not be completed. Showing available results above.'
+          );
+        }
       } catch (err) {
         console.error('Error submitting customer analysis query:', err);
         const friendlyMsg = (err && err.message && !err.message.startsWith('Failed to fetch'))

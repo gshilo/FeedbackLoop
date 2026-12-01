@@ -130,6 +130,11 @@ def _extract_payload_error(payload: Any, context: str = "request") -> Optional[s
     return None
 
 
+def _is_partial_error_payload(payload: Any) -> bool:
+    """Returns True if a downstream agent returned a PARTIAL_ERROR payload (which must not be cached)."""
+    return isinstance(payload, dict) and str(payload.get("status", "")).upper() == "PARTIAL_ERROR"
+
+
 # =====================================================================
 # Lazy Local-Dev Agent Delegation (Used ONLY when *_AGENT_ID is unset)
 # =====================================================================
@@ -197,16 +202,17 @@ def _local_write_customer_rating(
     if CUSTOMER_AGENT_ID:
         return False
     from customer_agent.agent import write_customer_rating_to_bigquery as _write_rating
-    return bool(
-        _write_rating(
-            customer_id=customer_id,
-            customer_name=customer_name,
-            rating=rating,
-            description=description,
-            timestamp=timestamp,
-            project_id=project_id,
-        )
+    res = _write_rating(
+        customer_id=customer_id,
+        customer_name=customer_name,
+        rating=rating,
+        description=description,
+        timestamp=timestamp,
+        project_id=project_id,
     )
+    if isinstance(res, dict):
+        return str(res.get("status", "")).lower() == "success"
+    return res is True
 
 
 def _get_local_customer_service_module() -> Optional[Any]:
@@ -2021,9 +2027,11 @@ def get_customer_analysis_dashboard():
         if payload_err:
             return jsonify({"status": "ERROR", "error": payload_err}), 502
 
-        CUSTOMER_ANALYSIS_CACHE = data
+        is_partial = _is_partial_error_payload(data)
+        if not is_partial:
+            CUSTOMER_ANALYSIS_CACHE = data
         resp = jsonify(data)
-        resp.headers["X-Cache"] = "MISS"
+        resp.headers["X-Cache"] = "BYPASS" if is_partial else "MISS"
         return resp
     except Exception as e:
         logger.exception(f"Error computing customer analysis dashboard: {e}")
@@ -2070,7 +2078,7 @@ def prewarm_tab_caches():
         logger.info("[Startup Warmup] Pre-warming background caches for Tab 2 & Tab 3 via Auditor Agent...")
         try:
             summary_data = _invoke_analytics_summary()
-            if not _extract_payload_error(summary_data, context="analytics_summary"):
+            if not _extract_payload_error(summary_data, context="analytics_summary") and not _is_partial_error_payload(summary_data):
                 ANALYTICS_SUMMARY_CACHE = summary_data
                 logger.info("[Startup Warmup] Analytics summary cache pre-warmed successfully.")
         except Exception as e:
@@ -2078,7 +2086,7 @@ def prewarm_tab_caches():
 
         try:
             charts_data = _invoke_analytics_charts()
-            if not _extract_payload_error(charts_data, context="analytics_charts"):
+            if not _extract_payload_error(charts_data, context="analytics_charts") and not _is_partial_error_payload(charts_data):
                 ANALYTICS_CHARTS_CACHE = charts_data
                 logger.info("[Startup Warmup] Analytics charts cache pre-warmed successfully.")
         except Exception as e:
@@ -2086,7 +2094,7 @@ def prewarm_tab_caches():
 
         try:
             ca_data = _invoke_customer_analysis_dashboard()
-            if not _extract_payload_error(ca_data, context="customer_analysis_dashboard"):
+            if not _extract_payload_error(ca_data, context="customer_analysis_dashboard") and not _is_partial_error_payload(ca_data):
                 CUSTOMER_ANALYSIS_CACHE = ca_data
                 logger.info("[Startup Warmup] Customer analysis cache pre-warmed successfully.")
         except Exception as e:
@@ -2116,10 +2124,12 @@ def analytics_summary():
         if payload_err:
             return jsonify({"status": "ERROR", "error": payload_err}), 502
 
-        ANALYTICS_SUMMARY_CACHE = data
+        is_partial = _is_partial_error_payload(data)
+        if not is_partial:
+            ANALYTICS_SUMMARY_CACHE = data
         resp = jsonify(data)
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        resp.headers["X-Cache"] = "MISS"
+        resp.headers["X-Cache"] = "BYPASS" if is_partial else "MISS"
         return resp
     except Exception as e:
         logger.exception(f"Error computing analytics summary: {e}")
@@ -2147,10 +2157,12 @@ def analytics_charts():
         if payload_err:
             return jsonify({"status": "ERROR", "error": payload_err}), 502
 
-        ANALYTICS_CHARTS_CACHE = data
+        is_partial = _is_partial_error_payload(data)
+        if not is_partial:
+            ANALYTICS_CHARTS_CACHE = data
         resp = jsonify(data)
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        resp.headers["X-Cache"] = "MISS"
+        resp.headers["X-Cache"] = "BYPASS" if is_partial else "MISS"
         return resp
     except Exception as e:
         logger.exception(f"Error computing analytics charts: {e}")

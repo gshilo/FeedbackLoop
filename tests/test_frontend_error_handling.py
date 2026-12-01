@@ -4,6 +4,8 @@ import json
 import os
 import pathlib
 import sys
+import threading
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -44,6 +46,8 @@ class TestFrontendNoMockFallbacksStatic(unittest.TestCase):
         self.assertIn("eventSource.addEventListener('error'", html)
         self.assertIn("auditor-error-banner", html)
         self.assertIn("appendChatError", html)
+        self.assertIn("PARTIAL_ERROR", html)
+        self.assertIn("q.status === 'NOT_RUN'", html)
 
 
 class TestFrontendErrorSurfacing(unittest.TestCase):
@@ -99,8 +103,11 @@ class TestFrontendErrorSurfacing(unittest.TestCase):
     def test_prewarm_slot_failure_records_error_without_mock_persona(self):
         import frontend.app as frontend_app
 
-        slot = frontend_app.PrewarmedDialogSlot(slot_id="pw-test-err", generation=frontend_app._PREWARM_GENERATION)
-        with patch.object(frontend_app, "_create_customer_agent_session", return_value="sess-1"), \
+        pinned_gen = 9999
+        slot = frontend_app.PrewarmedDialogSlot(slot_id="pw-test-err", generation=pinned_gen)
+        with patch.object(frontend_app, "_PREWARM_BUILDER_SEMAPHORE", threading.Semaphore(1)), \
+             patch.object(frontend_app, "_PREWARM_GENERATION", pinned_gen), \
+             patch.object(frontend_app, "_create_customer_agent_session", return_value="sess-1"), \
              patch.object(frontend_app, "_initiate_customer_persona_via_agent", side_effect=RuntimeError("boom")):
             frontend_app._populate_prewarm_slot(slot)
 
@@ -108,6 +115,59 @@ class TestFrontendErrorSurfacing(unittest.TestCase):
         self.assertIsNone(slot.persona)
         self.assertTrue(slot.persona_ready.is_set())
         self.assertTrue(slot.turn2_ready.is_set())
+
+    def test_local_write_customer_rating_handles_error_and_success_dicts(self):
+        import frontend.app as frontend_app
+
+        fake_ca_pkg = types.ModuleType("customer_agent")
+        fake_ca_agent = types.ModuleType("customer_agent.agent")
+        fake_write = MagicMock(side_effect=[
+            {"status": "error", "error": "BigQuery write failed"},
+            {"status": "success", "row": {"rating": 5}},
+        ])
+        fake_ca_agent.write_customer_rating_to_bigquery = fake_write
+        fake_ca_pkg.agent = fake_ca_agent
+
+        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", ""), \
+             patch.dict(sys.modules, {"customer_agent": fake_ca_pkg, "customer_agent.agent": fake_ca_agent}):
+            self.assertFalse(
+                frontend_app._local_write_customer_rating(1, "Alice", 2, "Issue")
+            )
+            self.assertTrue(
+                frontend_app._local_write_customer_rating(2, "Bob", 5, "Great")
+            )
+
+    def test_partial_error_payloads_are_not_cached(self):
+        import frontend.app as frontend_app
+
+        client = frontend_app.app.test_client()
+        partial_payload = {
+            "status": "PARTIAL_ERROR",
+            "user_message": "Some metrics could not be loaded right now.",
+            "error": "Some metrics could not be loaded right now.",
+            "kpis": {},
+        }
+
+        with patch.object(frontend_app, "ANALYTICS_SUMMARY_CACHE", None), \
+             patch.object(frontend_app, "ANALYTICS_CHARTS_CACHE", None), \
+             patch.object(frontend_app, "CUSTOMER_ANALYSIS_CACHE", None), \
+             patch.object(frontend_app, "_invoke_analytics_summary", return_value=partial_payload), \
+             patch.object(frontend_app, "_invoke_analytics_charts", return_value=partial_payload), \
+             patch.object(frontend_app, "_invoke_customer_analysis_dashboard", return_value=partial_payload):
+
+            for url in (
+                "/api/analytics/summary?refresh=true",
+                "/api/analytics/charts?refresh=true",
+                "/api/customer-analysis/dashboard?refresh=true",
+            ):
+                resp = client.get(url)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers.get("X-Cache"), "BYPASS")
+                self.assertEqual(resp.get_json()["status"], "PARTIAL_ERROR")
+
+            self.assertIsNone(frontend_app.ANALYTICS_SUMMARY_CACHE)
+            self.assertIsNone(frontend_app.ANALYTICS_CHARTS_CACHE)
+            self.assertIsNone(frontend_app.CUSTOMER_ANALYSIS_CACHE)
 
     def test_start_conversation_returns_503_user_friendly_error_on_agent_failure(self):
         import frontend.app as frontend_app
