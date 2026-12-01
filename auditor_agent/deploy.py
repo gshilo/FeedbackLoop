@@ -47,8 +47,18 @@ def get_default_project() -> str:
         proj = res.stdout.strip()
         if res.returncode == 0 and proj and proj != "(unset)":
             return proj
-    except Exception:
-        pass
+        if res.returncode != 0:
+            print(
+                "Warning: Could not determine default Google Cloud project from gcloud CLI. "
+                "Pass --project or set GOOGLE_CLOUD_PROJECT.",
+                file=sys.stderr,
+            )
+    except Exception as e:
+        print(
+            f"Warning: Unable to run gcloud to detect default project ({type(e).__name__}). "
+            "Pass --project or set GOOGLE_CLOUD_PROJECT.",
+            file=sys.stderr,
+        )
     return ""
 
 
@@ -95,14 +105,16 @@ def parse_args():
 
 
 def find_existing_agent_engine_id(project: str, region: str, display_name: str) -> Optional[str]:
+    lookup_errors = []
     try:
         import vertexai
         client = vertexai.Client(project=project, location=region)
         for re in client.agent_engines.list():
             if re.api_resource.display_name == display_name:
                 return re.api_resource.name.split("/")[-1]
-    except Exception:
-        pass
+        return None
+    except Exception as e:
+        lookup_errors.append(f"vertexai.Client: {type(e).__name__}: {e}")
     try:
         import vertexai
         from vertexai.preview import reasoning_engines
@@ -110,16 +122,18 @@ def find_existing_agent_engine_id(project: str, region: str, display_name: str) 
         for re in reasoning_engines.ReasoningEngine.list():
             if re.display_name == display_name:
                 return re.resource_name.split("/")[-1]
-    except Exception:
-        pass
+        return None
+    except Exception as e:
+        lookup_errors.append(f"reasoning_engines: {type(e).__name__}: {e}")
     try:
-        tok = subprocess.run(
+        tok_res = subprocess.run(
             ["gcloud", "auth", "print-access-token"],
             capture_output=True,
             text=True,
             check=False,
-        ).stdout.strip()
-        if tok:
+        )
+        tok = tok_res.stdout.strip()
+        if tok_res.returncode == 0 and tok:
             url = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{region}/reasoningEngines"
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -127,8 +141,17 @@ def find_existing_agent_engine_id(project: str, region: str, display_name: str) 
                 for re_obj in data.get("reasoningEngines", []):
                     if re_obj.get("displayName") == display_name:
                         return re_obj.get("name", "").split("/")[-1]
-    except Exception:
-        pass
+            return None
+        lookup_errors.append("gcloud auth print-access-token returned no token")
+    except Exception as e:
+        lookup_errors.append(f"REST API: {type(e).__name__}: {e}")
+
+    if lookup_errors:
+        print(
+            f"Warning: Could not check for an existing '{display_name}' Agent Engine in "
+            f"{project}/{region}. Deployment will continue, or pass --agent_engine_id explicitly.",
+            file=sys.stderr,
+        )
     return None
 
 

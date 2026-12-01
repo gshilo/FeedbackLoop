@@ -107,9 +107,9 @@ Every rule synthesized or appended MUST include an explicit provenance indicatio
 
 ---
 
-## 5. Output Schema & Status Reporting
+## 5. Output Schema, Status Reporting & Error Handling Policy
 The Auditor pipeline returns a structured JSON report:
-* `status`: Pipeline execution status (`COMPLETED` or `ERROR`).
+* `status`: Pipeline execution status (`COMPLETED`, `PARTIAL_ERROR`, or `ERROR`).
 * `timestamp`: ISO 8601 execution timestamp.
 * `detected_issues`: Specific customer complaints, policy errors, or latency bottlenecks.
 * `average_rating`: Mean CSAT score across analyzed sessions.
@@ -120,8 +120,12 @@ The Auditor pipeline returns a structured JSON report:
 * `github_commit_success`: Boolean flag indicating whether the commit and push succeeded.
 * `target_branch`: Target branch name (`new_version`).
 * `repo`: Target GitHub repository (`gshilo/experthub_context`).
-* `workflow_state`: Workflow lifecycle status (`AWAITING_HUMAN_REVIEW`).
+* `workflow_state`: Workflow lifecycle status (`AWAITING_HUMAN_REVIEW`, `GITHUB_SYNC_FAILED`, or `FAILED`).
 * `okf_file`: Target OKF filename (`dynamic_context.md`).
+
+### Strict Error Transparency Rule
+* **Never fabricate or mock data on failure:** When any BigQuery query, GitHub synchronization, or tool call fails (`status: "ERROR"` or `"PARTIAL_ERROR"`), NEVER invent placeholder metrics, synthetic charts, fake telemetry findings, or mocked activity to mask the error.
+* **Always surface user-friendly error messages:** Present a clear, plain-language explanation of what could not be completed and suggest a practical next step (e.g., retrying or checking configuration). Do not expose raw stack traces or cryptic internal exception strings to end users; full technical details are logged server-side for operators.
 
 ---
 

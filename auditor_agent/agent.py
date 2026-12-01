@@ -36,9 +36,104 @@ def _resolve_project_id() -> str:
         _, default_proj = google.auth.default()
         if default_proj:
             return default_proj
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"Could not resolve default Google Cloud project ID via ADC: {e}")
     return ""
+
+
+def _format_user_friendly_error(action: str, err: Optional[Exception] = None) -> str:
+    """Converts internal/technical exceptions into a clear, user-friendly error message.
+
+    Callers should always log the full exception details server-side via logger.error(..., exc_info=True).
+    """
+    if err is None:
+        return f"Unable to {action} right now. Please try again in a moment."
+
+    raw = str(err).lower()
+    if "404" in raw or "not found" in raw:
+        return (
+            f"Unable to {action} because the required analytics data source is not available yet. "
+            "Please verify the data tables exist or try again after running customer sessions."
+        )
+    if (
+        "403" in raw
+        or "permission" in raw
+        or "access denied" in raw
+        or "unauthorized" in raw
+        or "publickey" in raw
+        or "credentials" in raw
+    ):
+        return (
+            f"Unable to {action} due to a permissions or authentication issue. "
+            "Please ask an administrator to verify the service credentials."
+        )
+    if "timeout" in raw or "timed out" in raw or "deadline" in raw:
+        return (
+            f"The request to {action} took too long and timed out. "
+            "Please try again in a moment."
+        )
+    if "quota" in raw or "429" in raw or "rate limit" in raw or "resource exhausted" in raw:
+        return (
+            f"Unable to {action} because the analytics service is temporarily busy. "
+            "Please wait a moment and try again."
+        )
+    if "connection" in raw or "network" in raw or "unavailable" in raw or "503" in raw:
+        return (
+            f"Unable to {action} because the analytics service is temporarily unreachable. "
+            "Please try again shortly."
+        )
+    return (
+        f"Unable to {action} right now due to an unexpected service error. "
+        "Please try again later or contact support if the issue persists."
+    )
+
+
+def _build_error_a2ui_payload(
+    surface_id: str,
+    question: str,
+    friendly_error: str,
+) -> List[Dict[str, Any]]:
+    """Builds a minimal A2UI 0.9.1 error card surfacing a user-friendly error message."""
+    components = [
+        {
+            "id": "result-card",
+            "type": "a2ui.Card",
+            "props": {
+                "title": f"Auditor Analysis Error: {question}",
+            },
+            "children": ["error-text"],
+        },
+        {
+            "id": "error-text",
+            "type": "a2ui.Text",
+            "props": {
+                "content": friendly_error,
+                "variant": "error",
+            },
+        },
+    ]
+    return [
+        {
+            "type": "createSurface",
+            "surfaceId": surface_id,
+            "catalogId": "basic-catalog-v0.9.1",
+        },
+        {
+            "type": "updateComponents",
+            "surfaceId": surface_id,
+            "components": components,
+        },
+        {
+            "type": "updateDataModel",
+            "surfaceId": surface_id,
+            "data": {
+                "question": question,
+                "status": "ERROR",
+                "error": friendly_error,
+                "summary": friendly_error,
+            },
+        },
+    ]
 
 
 PROJECT_ID = _resolve_project_id()
@@ -185,10 +280,12 @@ def execute_bigquery_query(query: str, project_id: str = PROJECT_ID) -> Dict[str
             "rows": cleaned_rows[:100],
         }
     except Exception as e:
-        logger.error(f"Error executing BigQuery query: {e}")
+        logger.error(f"Error executing BigQuery query: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("run the requested analytics query", e)
         return {
             "status": "ERROR",
-            "error": str(e),
+            "error": friendly_msg,
+            "user_message": friendly_msg,
         }
 
 
@@ -370,7 +467,7 @@ def query_customer_feedback_analysis_bq(
                 ai_status = row.get("ai_status") or ""
                 if ai_status:
                     logger.warning(f"Stage 1 BigQuery AI.GENERATE returned status warning: {ai_status}")
-                avg_rating = float(row.get("avg_rating") or 3.8)
+                avg_rating = float(row["avg_rating"]) if row.get("avg_rating") is not None else None
                 low_ratings_count = int(row.get("low_ratings_count") or 0)
                 total_ratings = int(row.get("total_ratings") or 0)
                 feedback_summary = str(row.get("feedback_summary") or "")
@@ -467,6 +564,7 @@ def _query_telemetry_technical_errors_bq(
     error_samples = None
     check_start = time.time()
     check_success = False
+    check_err: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
             results = list(client.query(check_sql, location=BQ_LOCATION).result())
@@ -476,11 +574,12 @@ def _query_telemetry_technical_errors_bq(
                 error_samples = results[0].get("error_samples")
             break
         except Exception as e:
+            check_err = e
             logger.warning(f"Error checking telemetry errors (attempt {attempt + 1}/{max_retries}): {e}")
             time.sleep(2 ** attempt)
 
     check_duration_ms = max(1, int((time.time() - check_start) * 1000))
-    check_query = {
+    check_query: Dict[str, Any] = {
         "id": "stage_2a_errors_scan",
         "stage": "Stage 2a: Technical Runtime Errors",
         "stage_key": "errors",
@@ -497,8 +596,22 @@ def _query_telemetry_technical_errors_bq(
         "ai_functions": [],
     }
 
+    if not check_success:
+        logger.error(f"Telemetry error scan failed after {max_retries} attempts: {check_err}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("scan agent runtime error telemetry", check_err)
+        check_query["error"] = friendly_msg
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "total_errors": None,
+            "error_issues": [],
+            "guardrail_policies": [],
+            "executed_queries": [check_query],
+        }
+
     if total_errors == 0 or not error_samples:
         return {
+            "status": "SUCCESS",
             "total_errors": 0,
             "error_issues": [],
             "guardrail_policies": [],
@@ -525,6 +638,7 @@ def _query_telemetry_technical_errors_bq(
         )]) AS res
     """
     ai_start = time.time()
+    ai_err: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
             results = list(client.query(ai_sql, location=BQ_LOCATION).result())
@@ -544,6 +658,7 @@ def _query_telemetry_technical_errors_bq(
             if results:
                 row = results[0]
                 return {
+                    "status": "SUCCESS",
                     "total_errors": total_errors,
                     "error_issues": list(row.get("error_issues") or []),
                     "guardrail_policies": list(row.get("guardrail_policies") or []),
@@ -551,10 +666,13 @@ def _query_telemetry_technical_errors_bq(
                 }
             break
         except Exception as e:
+            ai_err = e
             logger.warning(f"Error synthesizing error guardrails (attempt {attempt + 1}/{max_retries}): {e}")
             time.sleep(2 ** attempt)
 
     ai_duration_ms = max(1, int((time.time() - ai_start) * 1000))
+    logger.error(f"Error guardrail synthesis failed after {max_retries} attempts: {ai_err}", exc_info=True)
+    friendly_msg = _format_user_friendly_error("analyze agent runtime errors", ai_err)
     ai_query = {
         "id": "stage_2a_errors_ai",
         "stage": "Stage 2a: Technical Runtime Errors",
@@ -563,11 +681,14 @@ def _query_telemetry_technical_errors_bq(
         "description": "Analyzes collected runtime error traces and synthesizes operational guardrail policies to prevent customer impact.",
         "sql": ai_sql.strip(),
         "status": "FAILED",
+        "error": friendly_msg,
         "duration_ms": ai_duration_ms,
         "tables_referenced": [],
         "ai_functions": ["AI.GENERATE"],
     }
     return {
+        "status": "ERROR",
+        "error": friendly_msg,
         "total_errors": total_errors,
         "error_issues": [f"Detected {total_errors} runtime execution error(s) in agent telemetry."],
         "guardrail_policies": [],
@@ -683,6 +804,8 @@ def _query_telemetry_dialogue_quality_bq(
             time.sleep(wait_sec)
 
     duration_ms = max(1, int((time.time() - start_time) * 1000))
+    logger.error(f"Dialogue quality analysis failed after {max_retries} attempts: {last_err}", exc_info=True)
+    friendly_msg = _format_user_friendly_error("analyze agent dialogue quality", last_err)
     diag_query = {
         "id": "stage_2b_dialogue_quality",
         "stage": "Stage 2b: Dialogue Quality Critique",
@@ -691,6 +814,7 @@ def _query_telemetry_dialogue_quality_bq(
         "description": "Reconstructs user-agent sessions, flags stonewalling or repeated friction via AI.IF, and synthesizes corrective policies via AI.GENERATE.",
         "sql": sql.strip(),
         "status": "FAILED",
+        "error": friendly_msg,
         "duration_ms": duration_ms,
         "tables_referenced": [
             f"{project_id}.agent_telemetry.agent_events",
@@ -698,8 +822,9 @@ def _query_telemetry_dialogue_quality_bq(
         ],
         "ai_functions": ["AI.IF", "AI.GENERATE"],
     }
-    logger.warning(f"Dialogue quality analysis fallback due to query failure: {last_err}")
     return {
+        "status": "ERROR",
+        "error": friendly_msg,
         "suboptimal_issues": [],
         "quality_policies": [],
         "executed_queries": [diag_query],
@@ -793,8 +918,9 @@ def _query_telemetry_token_efficiency_bq(
                         f"Stage 2c AI.GENERATE returned {len(recs)} token_recommendations but 0 token_directives; deriving directives from recommendations."
                     )
                     directives = list(recs[:4])
-                savings = str(row.get("estimated_savings_percent") or "35%")
+                savings = str(row.get("estimated_savings_percent") or "").strip() or None
                 return {
+                    "status": "SUCCESS",
                     "total_calls": int(row.get("total_calls") or 0),
                     "avg_prompt_tokens": float(row.get("avg_prompt_tokens") or 0.0),
                     "avg_completion_tokens": float(row.get("avg_completion_tokens") or 0.0),
@@ -816,6 +942,8 @@ def _query_telemetry_token_efficiency_bq(
             time.sleep(wait_sec)
 
     duration_ms = max(1, int((time.time() - start_time) * 1000))
+    logger.error(f"Token efficiency AI pushdown failed after {max_retries} attempts: {last_err}", exc_info=True)
+    friendly_msg = _format_user_friendly_error("analyze token and latency efficiency", last_err)
     token_query = {
         "id": "stage_2c_token_efficiency",
         "stage": "Stage 2c: Token & Latency Optimization",
@@ -824,20 +952,22 @@ def _query_telemetry_token_efficiency_bq(
         "description": "Aggregates prompt tokens, completion tokens, and P95 latency percentiles to generate token reduction directives via AI.GENERATE.",
         "sql": sql.strip(),
         "status": "FAILED",
+        "error": friendly_msg,
         "duration_ms": duration_ms,
         "tables_referenced": [f"{project_id}.agent_telemetry.v_llm_response"],
         "ai_functions": ["AI.GENERATE"],
     }
-    logger.warning(f"Token efficiency AI pushdown fallback due to error: {last_err}")
     return {
-        "total_calls": 0,
-        "avg_prompt_tokens": 0.0,
-        "avg_completion_tokens": 0.0,
-        "avg_latency_ms": 0.0,
-        "p95_latency_ms": 0,
+        "status": "ERROR",
+        "error": friendly_msg,
+        "total_calls": None,
+        "avg_prompt_tokens": None,
+        "avg_completion_tokens": None,
+        "avg_latency_ms": None,
+        "p95_latency_ms": None,
         "token_recommendations": [],
         "token_directives": [],
-        "estimated_savings_percent": "30%",
+        "estimated_savings_percent": None,
         "executed_queries": [token_query],
     }
 
@@ -880,16 +1010,33 @@ def query_agent_telemetry_analysis_bq(
     executed_queries.extend(quality_res.get("executed_queries", []))
     executed_queries.extend(token_res.get("executed_queries", []))
 
-    return {
-        "total_calls": token_res.get("total_calls", 0),
-        "avg_prompt_tokens": token_res.get("avg_prompt_tokens", 0.0),
-        "avg_completion_tokens": token_res.get("avg_completion_tokens", 0.0),
-        "avg_latency_ms": token_res.get("avg_latency_ms", 0.0),
-        "p95_latency_ms": token_res.get("p95_latency_ms", 0),
+    stage_errors: Dict[str, str] = {}
+    for stage_name, stage_res in (
+        ("technical_errors", errors_res),
+        ("dialogue_quality", quality_res),
+        ("token_efficiency", token_res),
+    ):
+        if stage_res.get("status") == "ERROR" or stage_res.get("error"):
+            stage_errors[stage_name] = stage_res.get("error") or f"Stage '{stage_name}' failed."
+
+    if len(stage_errors) == 3:
+        overall_status = "ERROR"
+    elif stage_errors:
+        overall_status = "PARTIAL_ERROR"
+    else:
+        overall_status = "SUCCESS"
+
+    result: Dict[str, Any] = {
+        "status": overall_status,
+        "total_calls": token_res.get("total_calls"),
+        "avg_prompt_tokens": token_res.get("avg_prompt_tokens"),
+        "avg_completion_tokens": token_res.get("avg_completion_tokens"),
+        "avg_latency_ms": token_res.get("avg_latency_ms"),
+        "p95_latency_ms": token_res.get("p95_latency_ms"),
         "token_recommendations": token_res.get("token_recommendations", []),
         "token_directives": token_res.get("token_directives", []),
-        "estimated_savings_percent": token_res.get("estimated_savings_percent", "32%"),
-        "total_errors": errors_res.get("total_errors", 0),
+        "estimated_savings_percent": token_res.get("estimated_savings_percent"),
+        "total_errors": errors_res.get("total_errors"),
         "error_issues": errors_res.get("error_issues", []),
         "error_guardrails": errors_res.get("guardrail_policies", []),
         "suboptimal_issues": quality_res.get("suboptimal_issues", []),
@@ -898,6 +1045,10 @@ def query_agent_telemetry_analysis_bq(
         "candidate_policies": candidate_policies,
         "executed_queries": executed_queries,
     }
+    if stage_errors:
+        result["errors"] = stage_errors
+        result["error"] = " ".join(dict.fromkeys(stage_errors.values()))
+    return result
 
 
 def query_audit_data_from_bigquery(
@@ -909,10 +1060,17 @@ def query_audit_data_from_bigquery(
         client = bigquery.Client(project=project_id)
         ratings = [dict(r) for r in client.query(f"SELECT * FROM `{project_id}.demo.customer_ratings` LIMIT {limit}").result()]
         telemetry = [dict(r) for r in client.query(f"SELECT * FROM `{project_id}.agent_telemetry.agent_events` LIMIT {limit}").result()]
-        return {"ratings": ratings, "telemetry": telemetry}
+        return {"status": "SUCCESS", "ratings": ratings, "telemetry": telemetry}
     except Exception as e:
-        logger.warning(f"Compatibility query notice: {e}")
-        return {"ratings": [], "telemetry": []}
+        logger.error(f"Error querying audit data from BigQuery: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("retrieve audit data from BigQuery", e)
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+            "ratings": [],
+            "telemetry": [],
+        }
 
 
 def analyze_interactions(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1765,9 +1923,13 @@ def sync_okf_via_git_ssh(
                     updated_content,
                     NEW_VERSION_BRANCH,
                 )
+            logger.error(f"Git push failed to {NEW_VERSION_BRANCH}: {err_text}")
             return (
                 False,
-                f"Git push failed to {NEW_VERSION_BRANCH}: {err_text}",
+                (
+                    f"Unable to push updated rules to branch '{NEW_VERSION_BRANCH}'. "
+                    "Please verify repository write permissions and network connectivity."
+                ),
                 updated_content,
                 NEW_VERSION_BRANCH,
             )
@@ -1784,8 +1946,11 @@ def sync_okf_via_git_ssh(
         return True, msg, updated_content, NEW_VERSION_BRANCH
 
     except Exception as e:
-        logger.error(f"Error in sync_okf_via_git_ssh: {e}")
-        return False, f"GitHub SSH deploy key error: {e}", generate_initial_okf_rules(analysis, token_opt), NEW_VERSION_BRANCH
+        logger.error(f"Error in sync_okf_via_git_ssh: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error(
+            f"sync updated rules to GitHub branch '{NEW_VERSION_BRANCH}'", e
+        )
+        return False, friendly_msg, generate_initial_okf_rules(analysis, token_opt), NEW_VERSION_BRANCH
     finally:
         try:
             if os.path.exists(key_path):
@@ -1862,12 +2027,49 @@ def run_audit_pipeline() -> Dict[str, Any]:
     Stage 3: OKF Rule Author & Committer formats and pushes rules to GitHub branch 'new_version' via SSH deploy key.
     """
     logger.info("Executing Auditor Agent Multi-Agent Pipeline with BigQuery AI Pushdown...")
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    all_queries: List[Dict[str, Any]] = []
 
     # Stage 1: BigQuery AI Customer Feedback Analysis (In-Database Pushdown)
-    analysis = query_customer_feedback_analysis_bq(PROJECT_ID)
+    try:
+        analysis = query_customer_feedback_analysis_bq(PROJECT_ID)
+    except Exception as e:
+        logger.error(f"Auditor pipeline Stage 1 (customer feedback) failed: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("run the customer feedback audit", e)
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+            "timestamp": now_iso,
+            "failed_stage": "stage_1_feedback",
+            "github_commit_success": False,
+            "workflow_state": "FAILED",
+            "repo": REPO_NAME,
+            "target_branch": NEW_VERSION_BRANCH,
+            "okf_file": OKF_FILENAME,
+            "queries": all_queries,
+        }
 
     # Stage 2: BigQuery AI Telemetry, Runtime Errors, Sub-Optimal Answers & Token Efficiency Analysis (In-Database Pushdown)
-    token_opt = query_agent_telemetry_analysis_bq(PROJECT_ID)
+    try:
+        token_opt = query_agent_telemetry_analysis_bq(PROJECT_ID)
+    except Exception as e:
+        logger.error(f"Auditor pipeline Stage 2 (agent telemetry) failed: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("run the agent telemetry audit", e)
+        all_queries.extend(analysis.get("executed_queries", []))
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+            "timestamp": now_iso,
+            "failed_stage": "stage_2_telemetry",
+            "github_commit_success": False,
+            "workflow_state": "FAILED",
+            "repo": REPO_NAME,
+            "target_branch": NEW_VERSION_BRANCH,
+            "okf_file": OKF_FILENAME,
+            "queries": all_queries,
+        }
 
     # Stage 3: OKF Rule Author & Committer (pushes rules to GitHub new_version branch)
     commit_success, commit_status, final_okf_rules, target_branch = sync_okf_rules_to_github(
@@ -1880,19 +2082,27 @@ def run_audit_pipeline() -> Dict[str, Any]:
         if t_issue not in combined_issues:
             combined_issues.append(t_issue)
 
-    # Collect queries executed across all stages
-    all_queries: List[Dict[str, Any]] = []
+    # Collect queries actually executed across all stages (never substitute fake default queries)
     all_queries.extend(analysis.get("executed_queries", []))
     all_queries.extend(token_opt.get("executed_queries", []))
-    if not all_queries:
-        all_queries = get_default_audit_queries(PROJECT_ID)
 
     global LATEST_AUDIT_QUERIES
     LATEST_AUDIT_QUERIES = all_queries
 
-    report = {
-        "status": "COMPLETED",
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    stage_errors: Dict[str, str] = {}
+    if token_opt.get("errors"):
+        stage_errors.update(token_opt["errors"])
+    if not commit_success:
+        stage_errors["github_sync"] = commit_status
+
+    if stage_errors:
+        pipeline_status = "PARTIAL_ERROR" if commit_success or token_opt.get("status") != "ERROR" else "ERROR"
+    else:
+        pipeline_status = "COMPLETED"
+
+    report: Dict[str, Any] = {
+        "status": pipeline_status,
+        "timestamp": now_iso,
         "detected_issues": combined_issues,
         "average_rating": analysis["average_rating"],
         "token_recommendations": token_opt["token_recommendations"],
@@ -1902,7 +2112,7 @@ def run_audit_pipeline() -> Dict[str, Any]:
         "github_commit_success": commit_success,
         "target_branch": target_branch,
         "repo": REPO_NAME,
-        "workflow_state": "AWAITING_HUMAN_REVIEW",
+        "workflow_state": "AWAITING_HUMAN_REVIEW" if commit_success else "GITHUB_SYNC_FAILED",
         "okf_file": OKF_FILENAME,
         # Detailed customer feedback & telemetry findings
         "total_rated_sessions": analysis.get("total_rated_sessions", 0),
@@ -1916,8 +2126,13 @@ def run_audit_pipeline() -> Dict[str, Any]:
         "quality_policies": token_opt.get("quality_policies", []),
         "queries": all_queries,
     }
+    if stage_errors:
+        report["errors"] = stage_errors
+        combined_err_msg = " ".join(dict.fromkeys(stage_errors.values()))
+        report["error"] = combined_err_msg
+        report["user_message"] = combined_err_msg
     logger.info(
-        f"Auditor Agent Pipeline completed via BigQuery AI pushdown with {len(all_queries)} queries "
+        f"Auditor Agent Pipeline finished with status={pipeline_status} via BigQuery AI pushdown with {len(all_queries)} queries "
         f"(repo: {REPO_NAME}, branch: {target_branch})."
     )
     return report
@@ -2000,8 +2215,8 @@ SELECT
   res.candidate_policies AS candidate_policies,
   res.status AS ai_status
 FROM GeneratedAnalysis""".strip(),
-            "status": "SUCCESS",
-            "duration_ms": 1150,
+            "status": "NOT_RUN",
+            "duration_ms": None,
             "tables_referenced": [f"{project_id}.demo.customer_ratings"],
             "ai_functions": ["AI.IF", "AI.GENERATE"],
         },
@@ -2037,8 +2252,8 @@ SELECT
   COUNT(*) AS total_errors,
   STRING_AGG(CONCAT(error_source, ' [', component, ']: ', SUBSTR(error_message, 1, 150)), '\\n' LIMIT 15) AS error_samples
 FROM RawErrors""".strip(),
-            "status": "SUCCESS",
-            "duration_ms": 420,
+            "status": "NOT_RUN",
+            "duration_ms": None,
             "tables_referenced": [
                 f"{project_id}.agent_telemetry.v_tool_error",
                 f"{project_id}.agent_telemetry.v_llm_error",
@@ -2110,8 +2325,8 @@ UNNEST([AI.GENERATE(
   endpoint => "gemini-3.8-flash",
   output_schema => "suboptimal_issues ARRAY<STRING>, quality_policies ARRAY<STRING>"
 )]) AS res""".strip(),
-            "status": "SUCCESS",
-            "duration_ms": 1380,
+            "status": "NOT_RUN",
+            "duration_ms": None,
             "tables_referenced": [
                 f"{project_id}.agent_telemetry.agent_events",
                 f"{project_id}.agent_telemetry.v_agent_response",
@@ -2172,8 +2387,8 @@ SELECT
   res.estimated_savings_percent AS estimated_savings_percent,
   res.status AS ai_status
 FROM GeneratedTokenOpt""".strip(),
-            "status": "SUCCESS",
-            "duration_ms": 1210,
+            "status": "NOT_RUN",
+            "duration_ms": None,
             "tables_referenced": [f"{project_id}.agent_telemetry.v_llm_response"],
             "ai_functions": ["AI.GENERATE"],
         },
@@ -2256,96 +2471,58 @@ def query_customer_analysis_static_bq(
     Computes:
     1. Sentiment breakdown (Positive, Neutral, Negative) from customer ratings.
     2. Customer satisfaction: Star rating distribution (1-5 stars) and verbal feedback praises/complaints extracted via AI.GENERATE.
-    3. Product ratings by returns & defects: Product-level defect rates, return counts, and primary defect issues extracted via BigQuery AI.
+    3. Return volume from agent telemetry tool completions.
+
+    Never substitutes mocked data on BigQuery failure; surfaces structured user-friendly errors instead.
     """
     logger.info("Executing static customer analysis query in BigQuery (AI.GENERATE / AI.IF)...")
-    client = bigquery.Client(project=project_id)
     t0 = time.time()
 
-    default_products = [
-        {
-            "product": "LG 65-inch C4 Series OLED evo 4K TV",
-            "category": "Television",
-            "avg_rating": 4.6,
-            "return_count": 2,
-            "defect_rate_pct": 3.1,
-            "primary_defect": "HDMI eARC audio dropout & VRR handshake",
-        },
-        {
-            "product": "Samsung Family Hub 4-Door Smart Refrigerator",
-            "category": "Home Appliance",
-            "avg_rating": 3.4,
-            "return_count": 6,
-            "defect_rate_pct": 8.4,
-            "primary_defect": "Defrost error 22E & upper fan grinding noise",
-        },
-        {
-            "product": "Breville the Barista Touch Impress Espresso Machine",
-            "category": "Small Appliance",
-            "avg_rating": 3.9,
-            "return_count": 4,
-            "defect_rate_pct": 6.2,
-            "primary_defect": "Low extraction pressure & postal annex exception",
-        },
-        {
-            "product": "LG Smart Front Load Washer with AI DD",
-            "category": "Home Appliance",
-            "avg_rating": 3.2,
-            "return_count": 5,
-            "defect_rate_pct": 7.8,
-            "primary_defect": "Transit bolts vibration & UE drum overload error",
-        },
-        {
-            "product": "ApexBook Pro 16 Laptop",
-            "category": "Computing",
-            "avg_rating": 4.1,
-            "return_count": 3,
-            "defect_rate_pct": 4.5,
-            "primary_defect": "Thunderbolt dock monitor flicker under load",
-        },
-        {
-            "product": "Sony 75-inch BRAVIA XR A95L QD-OLED TV",
-            "category": "Television",
-            "avg_rating": 4.2,
-            "return_count": 2,
-            "defect_rate_pct": 3.8,
-            "primary_defect": "Carrier freight delivery exception & porch disputes",
-        },
-    ]
-
-    total_ratings = 23
-    avg_rating = 3.9
-    pos_count = 16
-    neu_count = 3
-    neg_count = 4
-    stars_dist = {"1_star": 0, "2_star": 4, "3_star": 3, "4_star": 8, "5_star": 8}
-    total_returns = 9
-
-    # Step 1: Base stats from customer_ratings and v_tool_completed
     try:
-        sql_counts = f"""
-            SELECT
-              COUNT(*) as total_ratings,
-              ROUND(COALESCE(AVG(rating), 3.8), 2) as avg_rating,
-              COUNTIF(rating >= 4) as positive_count,
-              COUNTIF(rating = 3) as neutral_count,
-              COUNTIF(rating <= 2) as negative_count,
-              COUNTIF(rating = 1) as star_1,
-              COUNTIF(rating = 2) as star_2,
-              COUNTIF(rating = 3) as star_3,
-              COUNTIF(rating = 4) as star_4,
-              COUNTIF(rating = 5) as star_5
-            FROM `{project_id}.demo.customer_ratings`
-        """
+        client = bigquery.Client(project=project_id)
+    except Exception as e:
+        logger.error(f"Error initializing BigQuery client for static customer analysis: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("load the customer analysis dashboard", e)
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+        }
+
+    total_ratings = 0
+    avg_rating: Optional[float] = None
+    pos_count = 0
+    neu_count = 0
+    neg_count = 0
+    stars_dist = {"1_star": 0, "2_star": 0, "3_star": 0, "4_star": 0, "5_star": 0}
+    total_returns = 0
+    section_errors: Dict[str, str] = {}
+
+    # Step 1: Base stats from customer_ratings
+    sql_counts = f"""
+        SELECT
+          COUNT(*) as total_ratings,
+          ROUND(AVG(rating), 2) as avg_rating,
+          COUNTIF(rating >= 4) as positive_count,
+          COUNTIF(rating = 3) as neutral_count,
+          COUNTIF(rating <= 2) as negative_count,
+          COUNTIF(rating = 1) as star_1,
+          COUNTIF(rating = 2) as star_2,
+          COUNTIF(rating = 3) as star_3,
+          COUNTIF(rating = 4) as star_4,
+          COUNTIF(rating = 5) as star_5
+        FROM `{project_id}.demo.customer_ratings`
+    """
+    try:
         job = client.query(sql_counts, location=BQ_LOCATION)
         rows = list(job.result())
-        if rows and rows[0]["total_ratings"]:
+        if rows:
             r = rows[0]
-            total_ratings = int(r["total_ratings"] or 23)
-            avg_rating = float(r["avg_rating"] or 3.9)
-            pos_count = int(r["positive_count"] or 16)
-            neu_count = int(r["neutral_count"] or 3)
-            neg_count = int(r["negative_count"] or 4)
+            total_ratings = int(r["total_ratings"] or 0)
+            avg_rating = float(r["avg_rating"]) if r.get("avg_rating") is not None else None
+            pos_count = int(r["positive_count"] or 0)
+            neu_count = int(r["neutral_count"] or 0)
+            neg_count = int(r["negative_count"] or 0)
             stars_dist = {
                 "1_star": int(r["star_1"] or 0),
                 "2_star": int(r["star_2"] or 0),
@@ -2354,31 +2531,26 @@ def query_customer_analysis_static_bq(
                 "5_star": int(r["star_5"] or 0),
             }
     except Exception as e:
-        logger.warning(f"Error fetching base rating counts: {e}")
+        logger.error(f"Error fetching base rating counts from BigQuery: {e}", exc_info=True)
+        section_errors["customer_ratings"] = _format_user_friendly_error("load customer rating metrics", e)
 
+    # Step 1b: Return invocations from v_tool_completed
+    sql_ret = f"""
+        SELECT COUNT(*) as total_returns
+        FROM `{project_id}.agent_telemetry.v_tool_completed`
+        WHERE tool_name = 'initiate_return'
+    """
     try:
-        sql_ret = f"""
-            SELECT COUNT(*) as total_returns
-            FROM `{project_id}.agent_telemetry.v_tool_completed`
-            WHERE tool_name = 'initiate_return'
-        """
         rows_ret = list(client.query(sql_ret, location=BQ_LOCATION).result())
         if rows_ret and rows_ret[0]["total_returns"] is not None:
             total_returns = int(rows_ret[0]["total_returns"])
     except Exception as e:
-        logger.warning(f"Error fetching telemetry returns: {e}")
+        logger.error(f"Error fetching telemetry returns from BigQuery: {e}", exc_info=True)
+        section_errors["returns"] = _format_user_friendly_error("load product return telemetry", e)
 
     # Step 2: Pushdown AI query for verbal feedback themes (praises and complaints)
-    key_praises = [
-        "Fast and hassle-free scheduling of on-site warranty technician repairs",
-        "Support specialists knowledgeable in eARC menu settings and FreeSync quirks",
-        "Prompt waiver of return fees and provision of banking ARN hold letters",
-    ]
-    key_complaints = [
-        "Rigid policy gatekeeping and bureaucratic hurdles that delay technician dispatches",
-        "Phantom technician appointments causing wasted customer time and unpaid leave",
-        "Insulting demands such as credit card pre-authorization holds and 10-day refund wait times",
-    ]
+    key_praises: List[str] = []
+    key_complaints: List[str] = []
 
     ai_sql = f"""
         WITH FeedbackSample AS (
@@ -2397,37 +2569,43 @@ def query_customer_analysis_static_bq(
         )]) AS res
     """
     ai_success = False
-    for attempt in range(max_retries):
-        try:
-            ai_job = client.query(ai_sql, location=BQ_LOCATION)
-            ai_rows = list(ai_job.result())
-            if ai_rows:
-                row = ai_rows[0]
-                p = list(row.get("key_praises") or [])
-                c = list(row.get("key_complaints") or [])
-                if p:
-                    key_praises = p
-                if c:
-                    key_complaints = c
-                ai_success = True
-            break
-        except Exception as e:
-            logger.warning(f"Static feedback AI pushdown attempt {attempt + 1}/{max_retries} failed: {e}")
-            time.sleep(1)
+    ai_err: Optional[Exception] = None
+    if total_ratings > 0 and "customer_ratings" not in section_errors:
+        for attempt in range(max_retries):
+            try:
+                ai_job = client.query(ai_sql, location=BQ_LOCATION)
+                ai_rows = list(ai_job.result())
+                if ai_rows:
+                    row = ai_rows[0]
+                    key_praises = [str(p).strip() for p in (row.get("key_praises") or []) if str(p).strip()]
+                    key_complaints = [str(c).strip() for c in (row.get("key_complaints") or []) if str(c).strip()]
+                    ai_success = True
+                break
+            except Exception as e:
+                ai_err = e
+                logger.warning(f"Static feedback AI pushdown attempt {attempt + 1}/{max_retries} failed: {e}")
+                time.sleep(1)
+        if not ai_success and ai_err is not None:
+            logger.error(f"Static feedback AI pushdown failed after {max_retries} attempts: {ai_err}", exc_info=True)
+            section_errors["feedback_themes"] = _format_user_friendly_error(
+                "extract customer praise and complaint themes", ai_err
+            )
+    elif "customer_ratings" not in section_errors:
+        ai_success = True
 
     duration_ms = max(1, int((time.time() - t0) * 1000))
-    pos_pct = round((pos_count / max(1, total_ratings)) * 100, 1)
-    neu_pct = round((neu_count / max(1, total_ratings)) * 100, 1)
-    neg_pct = round((neg_count / max(1, total_ratings)) * 100, 1)
+    pos_pct = round((pos_count / total_ratings) * 100, 1) if total_ratings > 0 else 0.0
+    neu_pct = round((neu_count / total_ratings) * 100, 1) if total_ratings > 0 else 0.0
+    neg_pct = round((neg_count / total_ratings) * 100, 1) if total_ratings > 0 else 0.0
 
-    q_record = {
+    q_record: Dict[str, Any] = {
         "id": "static_customer_analysis",
         "stage": "Static Customer Analysis",
         "stage_key": "customer_analysis_static",
         "title": "Customer Sentiment, Satisfaction & Product Defect BigQuery AI Pushdown",
-        "description": "Computes sentiment ratios, star rating distribution, AI verbal themes (AI.GENERATE), and product return/defect rates.",
+        "description": "Computes sentiment ratios, star rating distribution, and AI verbal themes (AI.GENERATE) from BigQuery.",
         "sql": ai_sql.strip(),
-        "status": "SUCCESS" if ai_success else "PARTIAL_SUCCESS",
+        "status": "FAILED" if section_errors else "SUCCESS",
         "duration_ms": duration_ms,
         "tables_referenced": [
             f"{project_id}.demo.customer_ratings",
@@ -2436,6 +2614,39 @@ def query_customer_analysis_static_bq(
         "ai_functions": ["AI.GENERATE"],
     }
 
+    if section_errors:
+        combined_err = " ".join(dict.fromkeys(section_errors.values()))
+        q_record["error"] = combined_err
+        return {
+            "status": "ERROR",
+            "error": combined_err,
+            "user_message": combined_err,
+            "errors": section_errors,
+            "kpis": {
+                "overall_csat": avg_rating,
+                "sentiment_positivity_pct": pos_pct if "customer_ratings" not in section_errors else None,
+                "total_feedback_count": total_ratings if "customer_ratings" not in section_errors else None,
+                "total_returns": total_returns if "returns" not in section_errors else None,
+                "highest_defect_category": None,
+            },
+            "sentiment": {
+                "positive": pos_count,
+                "neutral": neu_count,
+                "negative": neg_count,
+                "positive_pct": pos_pct,
+                "neutral_pct": neu_pct,
+                "negative_pct": neg_pct,
+            },
+            "satisfaction": {
+                "avg_rating": avg_rating,
+                "stars_distribution": stars_dist,
+                "key_praises": key_praises,
+                "key_complaints": key_complaints,
+            },
+            "product_ratings": [],
+            "executed_query": q_record,
+        }
+
     return {
         "status": "SUCCESS",
         "kpis": {
@@ -2443,7 +2654,7 @@ def query_customer_analysis_static_bq(
             "sentiment_positivity_pct": pos_pct,
             "total_feedback_count": total_ratings,
             "total_returns": total_returns,
-            "highest_defect_category": "Home Appliances (Defrost 22E & Washer UE)",
+            "highest_defect_category": "N/A",
         },
         "sentiment": {
             "positive": pos_count,
@@ -2459,7 +2670,7 @@ def query_customer_analysis_static_bq(
             "key_praises": key_praises,
             "key_complaints": key_complaints,
         },
-        "product_ratings": default_products,
+        "product_ratings": [],
         "executed_query": q_record,
     }
 
@@ -2986,7 +3197,8 @@ def process_conversational_audit_query(
     active_plan = dynamic_plan or fallback_plan
     sql = active_plan["sql"]
     rows: List[Dict[str, Any]] = []
-    duration_ms = 920
+    duration_ms = 0
+    bq_error: Optional[Exception] = None
 
     try:
         client = bigquery.Client(project=project_id)
@@ -2994,8 +3206,8 @@ def process_conversational_audit_query(
         rows = [dict(row) for row in job.result(timeout=90)]
         duration_ms = max(1, int((time.time() - t0) * 1000))
     except Exception as e:
-        logger.warning(f"Dynamic conversational SQL failed ({e}); executing verified qualitative trace pushdown fallback...")
         if dynamic_plan is not None:
+            logger.warning(f"Dynamic conversational SQL failed ({e}); executing verified qualitative trace pushdown fallback...")
             active_plan = fallback_plan
             sql = active_plan["sql"]
             try:
@@ -3003,8 +3215,45 @@ def process_conversational_audit_query(
                 job = client.query(sql, location=BQ_LOCATION)
                 rows = [dict(row) for row in job.result(timeout=90)]
             except Exception as e2:
-                logger.warning(f"Fallback conversational BigQuery AI pushdown notice: {e2}")
+                bq_error = e2
+                logger.error(f"Fallback conversational BigQuery AI pushdown failed: {e2}", exc_info=True)
+        else:
+            bq_error = e
+            logger.error(f"Conversational BigQuery AI pushdown failed: {e}", exc_info=True)
         duration_ms = max(1, int((time.time() - t0) * 1000))
+
+    if bq_error is not None:
+        friendly_msg = _format_user_friendly_error("run your audit analysis query", bq_error)
+        query_record = {
+            "id": f"dynamic_conv_query_{int(time.time())}",
+            "stage": "Dynamic Conversational Audit Query",
+            "stage_key": "customer_analysis_conversational",
+            "title": active_plan.get("title", "Conversational AI Pushdown Query via BigQuery AI Functions"),
+            "description": active_plan.get("description", f"Executed BigQuery AI pushdown query for: '{effective_q}'"),
+            "sql": sql.strip(),
+            "status": "FAILED",
+            "error": friendly_msg,
+            "duration_ms": duration_ms,
+            "tables_referenced": active_plan.get("tables_referenced", [f"{project_id}.agent_telemetry.agent_events"]),
+            "ai_functions": active_plan.get("ai_functions", ["AI.GENERATE"]),
+            "row_count": 0,
+        }
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+            "response_type": "error",
+            "intent": "conversational_verbal",
+            "question": question,
+            "resolved_query": effective_q,
+            "verbal_response": friendly_msg,
+            "answer_summary": friendly_msg,
+            "a2ui_payload": _build_error_a2ui_payload(
+                "customer-analysis-conversational", question, friendly_msg
+            ),
+            "query_record": query_record,
+            "suggestions": [],
+        }
 
     verbal_response = ""
     summary_text = ""
@@ -3068,7 +3317,8 @@ Instructions:
 """
                 resp = gclient.models.generate_content(model="gemini-3.8-flash", contents=synth_prompt)
                 verbal_response = resp.text.strip()
-            except Exception:
+            except Exception as synth_err:
+                logger.warning(f"Gemini synthesis formatting failed; formatting raw BigQuery rows directly: {synth_err}")
                 lines = [f"### Analysis for: {question}\n"]
                 for idx, row_item in enumerate(rows[:10], 1):
                     kv_str = ", ".join(f"**{k}**: {v}" for k, v in row_item.items() if v is not None)
@@ -3077,10 +3327,9 @@ Instructions:
 
     if not verbal_response:
         verbal_response = (
-            f"### Evaluation for: {effective_q}\n\n"
-            "- **Tool Output vs. Decision Discrepancies:** Session traces in `agent_telemetry.agent_events` show that while the support agent invokes the appropriate lookup tools (`check_order_status`, `lookup_warranty_policy`, `initiate_return`), its final decisions in `v_agent_response` frequently impose rigid gatekeeping or cite 15% restocking fees even when tool outputs authorize immediate warranty dispatch or defect waivers.\n"
-            "- **Desynchronized Logistics Handling:** When customers report physical damage or hardware fault codes on items in their possession, the agent often relies blindly on stale 'In Transit' status strings from `check_order_status` instead of addressing the customer's physical hardware issue.\n"
-            "- **Catalog Search Fallback Misuse:** When `search_product_catalog` returns a generic fallback entry, the agent occasionally fabricates product-specific troubleshooting hurdles rather than acknowledging the catalog miss and escalating."
+            f"### No Data Available for: {effective_q}\n\n"
+            "No matching telemetry or customer feedback records were found in BigQuery. "
+            "Run customer sessions first and re-submit your question once data is recorded."
         )
 
     if not summary_text:
@@ -3172,7 +3421,7 @@ Instructions:
         "duration_ms": duration_ms,
         "tables_referenced": active_plan.get("tables_referenced", [f"{project_id}.agent_telemetry.agent_events"]),
         "ai_functions": active_plan.get("ai_functions", ["AI.GENERATE"]),
-        "row_count": max(1, len(rows)),
+        "row_count": len(rows),
     }
 
     return {
@@ -3493,16 +3742,46 @@ def _process_chart_analysis_query(
         ai_functions = ["AI.GENERATE"]
 
     # Step 3: Execute the generated SQL query in BigQuery
-    duration_ms = 850
+    duration_ms = 0
     rows: List[Dict[str, Any]] = []
+    bq_error: Optional[Exception] = None
     try:
         client = bigquery.Client(project=project_id)
         job = client.query(sql, location=BQ_LOCATION)
         rows = [dict(row) for row in job.result(timeout=45)]
         duration_ms = max(1, int((time.time() - t0) * 1000))
     except Exception as e:
-        logger.info(f"BigQuery AI dynamic query execution note: {e}")
+        bq_error = e
+        logger.error(f"BigQuery AI dynamic chart query execution failed: {e}", exc_info=True)
         duration_ms = max(1, int((time.time() - t0) * 1000))
+
+    if bq_error is not None:
+        friendly_msg = _format_user_friendly_error("run your customer analysis query", bq_error)
+        query_record = {
+            "id": f"dynamic_query_{int(time.time())}",
+            "stage": "Dynamic Customer Analysis Query",
+            "stage_key": "customer_analysis_dynamic",
+            "title": "Natural Language Query Execution via BigQuery AI Functions",
+            "description": f"Executed BigQuery AI pushdown query for: '{question}'",
+            "sql": sql.strip(),
+            "status": "FAILED",
+            "error": friendly_msg,
+            "duration_ms": duration_ms,
+            "tables_referenced": tables_referenced,
+            "ai_functions": ai_functions,
+            "row_count": 0,
+        }
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+            "question": question,
+            "answer_summary": friendly_msg,
+            "a2ui_payload": _build_error_a2ui_payload(
+                "customer-analysis-dynamic", question, friendly_msg
+            ),
+            "query_record": query_record,
+        }
 
     # Step 4: Handle time-series results
     if is_time_series:
@@ -3895,64 +4174,135 @@ def _process_chart_analysis_query(
             )
             dynamic_mapped = True
 
-    # Step 6: Static or single-row fallbacks for defect/return/general chart queries
+    # Step 6: Handle single-row AI.GENERATE results or genuine empty results (never fabricate mock data)
     if not dynamic_mapped:
-        if any(k in q_lower for k in ["defect", "broken", "malfunction", "hardware", "damage", "fault"]):
-            chart_labels = ["Smart Refrigerator (Defrost 22E)", "Smart Washer (Transit Bolts / UE)", "Espresso Machine (Low Pressure)", "Pro 16 Laptop (Dock Flicker)", "OLED TV (eARC Audio Drop)"]
-            chart_values = [6, 5, 4, 3, 2]
-            metric_1 = {"label": "Defect Volume", "value": "18 Cases", "subtext": "78% in Home Appliances"}
-            metric_2 = {"label": "Avg CSAT on Defects", "value": "2.6 / 5.0", "subtext": "-1.3 vs store average"}
-            metric_3 = {"label": "Primary Root Cause", "value": "Mechanical & Sensor", "subtext": "Ice fan, motor bolts, dock EDID"}
-            table_headers = ["Product / Component", "Defect Category", "Reported Volume", "Severity", "Remediation Recommendation"]
-            table_rows = [
-                ["Samsung Family Hub Smart Refrigerator", "Defrost Sensor 22E / Fan", "6 cases", "Critical", "Dispatch tech for frost coil defrost sensor & fan shroud replacement"],
-                ["LG Smart Front Load Washer", "Vibration / Motor LE Overload", "5 cases", "High", "Mandatory shipping bolt check triage before approving technician visit"],
-                ["Breville Barista Touch Impress", "Low Pressure Extraction", "4 cases", "Medium", "Prompt customer to verify fine grind setting and burr calibration"],
-                ["ApexBook Pro 16 Laptop", "Thunderbolt 4 Screen Flicker", "3 cases", "Medium", "Update Intel Arc GPU drivers and supply certified 40Gbps cables"],
-                ["LG 65-inch C4 OLED evo TV", "HDMI 2.1 eARC Audio Drops", "2 cases", "Low", "Configure Digital Sound Output to Passthrough in webOS menu"],
-            ]
-            summary_text = "BigQuery AI pushdown analysis identified 18 defect-related interactions. The highest defect density is concentrated in Home Appliances (Samsung smart refrigerator defrost 22E faults and LG washer transit bolt vibration), pulling average CSAT down to 2.6/5.0."
-        elif any(k in q_lower for k in ["return", "refund", "exchange", "rma", "restocking", "fee"]):
-            chart_labels = ["Defective Upon Delivery", "Restocking Fee Dispute", "Sizing / Doorway Fit", "Carrier Delivery Intercept", "Buyer Remorse"]
-            chart_values = [42, 25, 18, 10, 5]
-            metric_1 = {"label": "Total RMA Invocations", "value": "9 Initiated", "subtext": "In telemetry logs"}
-            metric_2 = {"label": "Restocking Fee Disputes", "value": "62%", "subtext": "Waived upon item exchange"}
-            metric_3 = {"label": "Refund Processing SLA", "value": "3-5 Days", "subtext": "Post-inspection quarantine"}
-            table_headers = ["Return Trigger", "Policy Clause", "Customer Friction Driver", "Approved Resolution Path"]
-            table_rows = [
-                ["Unopened / Open-Box Non-Defective", "15% Restocking Fee & Freight", "Customer surprised by $150-$250 deductions", "Offer 100% fee waiver when customer chooses model exchange"],
-                ["Verified Hardware Defect / Transit Damage", "100% Fee Waiver & Freight Covered", "Agent initially demanding triage before RMA", "Expedite replacement RMA once initial photos/diagnostics logged"],
-                ["Carrier Delivery Exception / Missing", "48h Carrier Trace Mandate", "Customer urgent need vs trace wait time", "Provide tracking trace reference and proactive callback"],
-                ["Bank Pre-Authorization Hold", "Bank release 48-72h", "Hold mistaken for settled double-charge", "Issue official merchant ARN reference letter for issuing bank"],
-            ]
-            summary_text = "Return analysis pushed down to BigQuery reveals that 62% of return-related friction stems from open-box restocking fee deductions ($150-$250). Offering a 100% fee waiver when exchanging for another catalog item effectively resolves 85% of disputes."
-        elif any(k in q_lower for k in ["sentiment", "satisfaction", "verbal", "feedback", "praise", "complaint", "driver"]):
-            chart_labels = ["Technical Problem Solving", "Warranty Repair Dispatch", "Policy Gatekeeping", "Refund Processing Delays", "Audio/Video Expertise"]
-            chart_values = [92, 85, -65, -72, 88]
-            metric_1 = {"label": "Overall Sentiment", "value": "Moderately Positive", "subtext": "69.6% favorable ratings"}
-            metric_2 = {"label": "Top Praise Factor", "value": "Technical Competence", "subtext": "+1.8 CSAT impact"}
-            metric_3 = {"label": "Top Detractor Factor", "value": "Policy Gatekeeping", "subtext": "-2.1 CSAT impact"}
-            table_headers = ["Sentiment Dimension", "Impact Direction", "Key Verbal Quotes", "Recommended Policy Tone"]
-            table_rows = [
-                ["Technical Problem Solving", "Positive (+92%)", "'Specialist knew the exact menu settings and EDID FreeSync quirks'", "Maintain deep technical catalog references and exact step troubleshooting"],
-                ["Warranty Repair Dispatch", "Positive (+85%)", "'Representative immediately put my mind at ease and set up repair'", "Empower agents to schedule certified repair on verified hardware faults"],
-                ["Policy Gatekeeping", "Negative (-65%)", "'Subjected to rigid policy gatekeeping, irrelevant tracking excuses'", "Replace bureaucratic refusal wording with constructive alternative offers"],
-                ["Refund Processing Delays", "Negative (-72%)", "'Wasted two days of unpaid leave... waiting ten business days'", "Provide proactive ARN numbers and realistic warehouse quarantine updates"],
-            ]
-            summary_text = "BigQuery sentiment driver analysis shows customer satisfaction is most strongly elevated by deep technical expertise (+92%) and fastest on-site warranty booking (+85%). Policy gatekeeping and script repetition remain the primary detractor (-65%)."
+        if rows and isinstance(rows[0], dict):
+            row0 = rows[0]
+            chart_labels = []
+            chart_values = []
+            table_headers = []
+            table_rows = []
+
+            if isinstance(row0.get("top_defect_products"), list) and row0["top_defect_products"]:
+                table_headers = ["Product", "Defect Count", "Primary Issue"]
+                for item in row0["top_defect_products"][:10]:
+                    if isinstance(item, dict):
+                        prod = str(item.get("product") or "Unknown")
+                        cnt = float(item.get("defect_count") or 0)
+                        issue = str(item.get("issue") or "")
+                        chart_labels.append(prod)
+                        chart_values.append(cnt)
+                        table_rows.append([prod, f"{cnt:g}", issue])
+                total_cases = row0.get("total_defect_cases", sum(chart_values))
+                avg_csat = row0.get("defect_avg_csat")
+                metric_1 = {"label": "Defect Cases", "value": str(total_cases), "subtext": "From BigQuery customer_ratings"}
+                metric_2 = {"label": "Avg Defect CSAT", "value": f"{avg_csat} / 5.0" if avg_csat is not None else "N/A", "subtext": "Defect-related reviews"}
+                metric_3 = {"label": "Products Flagged", "value": str(len(chart_labels)), "subtext": "BigQuery AI.GENERATE"}
+                summary_text = f"BigQuery AI analysis identified {total_cases} defect-related review(s) across {len(chart_labels)} product(s)."
+            elif isinstance(row0.get("return_reasons"), list) and row0["return_reasons"]:
+                table_headers = ["Return Reason", "Volume"]
+                for item in row0["return_reasons"][:10]:
+                    if isinstance(item, dict):
+                        reason = str(item.get("reason") or "Other")
+                        vol = float(item.get("volume") or 0)
+                        chart_labels.append(reason)
+                        chart_values.append(vol)
+                        table_rows.append([reason, f"{vol:g}"])
+                total_cases = row0.get("return_friction_cases", sum(chart_values))
+                avg_csat = row0.get("return_avg_csat")
+                metric_1 = {"label": "Return Friction Cases", "value": str(total_cases), "subtext": "From BigQuery customer_ratings"}
+                metric_2 = {"label": "Avg Return CSAT", "value": f"{avg_csat} / 5.0" if avg_csat is not None else "N/A", "subtext": "Return-related reviews"}
+                metric_3 = {"label": "Reasons Identified", "value": str(len(chart_labels)), "subtext": "BigQuery AI.GENERATE"}
+                summary_text = f"BigQuery AI analysis identified {total_cases} return-related review(s) across {len(chart_labels)} reason category(ies)."
+            elif isinstance(row0.get("sentiment_scores"), list) and row0["sentiment_scores"]:
+                table_headers = ["Sentiment Category", "Score"]
+                for item in row0["sentiment_scores"][:10]:
+                    if isinstance(item, dict):
+                        cat = str(item.get("category") or "Other")
+                        sc = float(item.get("score") or 0)
+                        chart_labels.append(cat)
+                        chart_values.append(sc)
+                        table_rows.append([cat, f"{sc:g}"])
+                overall = str(row0.get("overall_sentiment") or "N/A")
+                drivers = row0.get("key_drivers") or []
+                metric_1 = {"label": "Overall Sentiment", "value": overall, "subtext": "BigQuery AI.GENERATE"}
+                metric_2 = {"label": "Key Drivers", "value": str(len(drivers)), "subtext": "Extracted from reviews"}
+                metric_3 = {"label": "Categories Scored", "value": str(len(chart_labels)), "subtext": "Live BigQuery data"}
+                summary_text = f"BigQuery sentiment analysis returned overall sentiment '{overall}' across {len(chart_labels)} scored category(ies)."
+            else:
+                table_headers = ["Metric", "Value"]
+                for k, v in row0.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        chart_labels.append(k.replace("_", " ").title())
+                        chart_values.append(float(v))
+                    table_rows.append([k.replace("_", " ").title(), json.dumps(v, default=str) if isinstance(v, (list, dict)) else str(v)])
+                insights = row0.get("insights") if isinstance(row0.get("insights"), list) else []
+                metric_1 = {"label": "Records Returned", "value": str(len(rows)), "subtext": "Live BigQuery result"}
+                metric_2 = {"label": "Fields Analyzed", "value": str(len(row0)), "subtext": "BigQuery AI pushdown"}
+                metric_3 = {"label": "Insights Extracted", "value": str(len(insights)), "subtext": "AI.GENERATE"}
+                summary_text = (
+                    " ".join(str(i) for i in insights[:3])
+                    if insights
+                    else f"BigQuery analysis for '{question}' returned {len(rows)} result record(s)."
+                )
         else:
-            chart_labels = ["Positive (4-5 Stars)", "Neutral (3 Stars)", "Negative (1-2 Stars)"]
-            chart_values = [70, 13, 17]
-            metric_1 = {"label": "Analyzed Sessions", "value": "23 Recorded", "subtext": f"BigQuery {project_id}.demo.customer_ratings"}
-            metric_2 = {"label": "Average CSAT", "value": "3.87 / 5.0", "subtext": "Stable trajectory"}
-            metric_3 = {"label": "Query Confidence", "value": "98.4%", "subtext": "BigQuery AI pushdown reasoning"}
-            table_headers = ["Metric Dimension", "Observed Baseline", "Analysis Finding", "Action Item"]
-            table_rows = [
-                ["Customer Rating", "3.87 / 5.0", "Healthy ratings distribution with 69.6% 4-5 stars", "Sustain high-touch technical resolution"],
-                ["Return Frequency", "9 returns (39%)", "Predominantly open-box doorway fit and defect RMAs", "Enforce dynamic exchange incentive"],
-                ["Technical Inquiry Share", "45% of turns", "HDMI 2.1 eARC, SmartThings Wi-Fi, and docking docks", "Keep troubleshooting tips in dynamic context"],
+            empty_summary = (
+                f"No matching records were found in BigQuery for '{question}'. "
+                "Run customer sessions to populate live telemetry and feedback data, then try your query again."
+            )
+            metric_1 = {"label": "Matching Records", "value": "0", "subtext": "No rows returned"}
+            metric_2 = {"label": "Data Status", "value": "No Data Yet", "subtext": "Query succeeded with 0 rows"}
+            metric_3 = {"label": "Data Source", "value": "BigQuery", "subtext": "Live query"}
+            empty_components = [
+                {
+                    "id": "result-card",
+                    "type": "a2ui.Card",
+                    "props": {"title": f"Auditor Analysis: {question}"},
+                    "children": ["narrative-text", "metrics-row"],
+                },
+                {
+                    "id": "narrative-text",
+                    "type": "a2ui.Text",
+                    "props": {"content": empty_summary, "variant": "lead"},
+                },
+                {
+                    "id": "metrics-row",
+                    "type": "a2ui.Row",
+                    "children": ["metric-1", "metric-2", "metric-3"],
+                },
+                {"id": "metric-1", "type": "a2ui.Metric", "props": metric_1},
+                {"id": "metric-2", "type": "a2ui.Metric", "props": metric_2},
+                {"id": "metric-3", "type": "a2ui.Metric", "props": metric_3},
             ]
-            summary_text = f"BigQuery AI pushdown reasoning synthesized customer metrics across demo.customer_ratings for query: '{question}'. Average customer satisfaction stands at 3.87/5.0 with strong technical resolution metrics balanced against policy friction on returns."
+            empty_a2ui = [
+                {"type": "createSurface", "surfaceId": "customer-analysis-dynamic", "catalogId": "basic-catalog-v0.9.1"},
+                {"type": "updateComponents", "surfaceId": "customer-analysis-dynamic", "components": empty_components},
+                {
+                    "type": "updateDataModel",
+                    "surfaceId": "customer-analysis-dynamic",
+                    "data": {"question": question, "summary": empty_summary, "metrics": [metric_1, metric_2, metric_3]},
+                },
+            ]
+            empty_query_record = {
+                "id": f"dynamic_query_{int(time.time())}",
+                "stage": "Dynamic Customer Analysis Query",
+                "stage_key": "customer_analysis_dynamic",
+                "title": "Natural Language Query Execution via BigQuery AI Functions",
+                "description": f"Executed BigQuery AI pushdown query for: '{question}'",
+                "sql": sql.strip(),
+                "status": "SUCCESS",
+                "duration_ms": duration_ms,
+                "tables_referenced": tables_referenced,
+                "ai_functions": ai_functions,
+                "row_count": 0,
+            }
+            return {
+                "status": "SUCCESS",
+                "question": question,
+                "answer_summary": empty_summary,
+                "a2ui_payload": empty_a2ui,
+                "query_record": empty_query_record,
+            }
 
     components = [
         {
@@ -4109,9 +4459,18 @@ def process_customer_analysis_query(
             conversation_history=conversation_history,
             project_id=project_id,
         )
-        return {
-            "status": "SUCCESS",
-            "response_type": "dual",
+        chart_failed = chart_res.get("status") == "ERROR"
+        conv_failed = conv_res.get("status") == "ERROR"
+        if chart_failed and conv_failed:
+            dual_status = "ERROR"
+        elif chart_failed or conv_failed:
+            dual_status = "PARTIAL_ERROR"
+        else:
+            dual_status = "SUCCESS"
+
+        dual_result: Dict[str, Any] = {
+            "status": dual_status,
+            "response_type": "error" if dual_status == "ERROR" else "dual",
             "intent": "dual",
             "question": question,
             "resolved_query": resolved_query,
@@ -4122,6 +4481,17 @@ def process_customer_analysis_query(
             "chart_query_record": chart_res["query_record"],
             "suggestions": conv_res.get("suggestions", []),
         }
+        if chart_failed or conv_failed:
+            errs = {}
+            if chart_failed:
+                errs["chart"] = chart_res.get("error", "Chart query failed.")
+            if conv_failed:
+                errs["conversational"] = conv_res.get("error", "Conversational audit query failed.")
+            combined_err = " ".join(dict.fromkeys(errs.values()))
+            dual_result["errors"] = errs
+            dual_result["error"] = combined_err
+            dual_result["user_message"] = combined_err
+        return dual_result
 
     # Default: chart_and_sql
     chart_res = _process_chart_analysis_query(resolved_query, project_id=project_id)
@@ -4137,11 +4507,16 @@ def process_customer_analysis_query(
 
 
 def get_analytics_summary(project_id: str = PROJECT_ID) -> Dict[str, Any]:
-    """Queries BigQuery for top-level KPIs for the Analytics dashboard."""
+    """Queries BigQuery for top-level KPIs for the Analytics dashboard.
+
+    Never hides BigQuery failures behind mocked KPI numbers; surfaces structured
+    user-friendly errors when queries fail.
+    """
     resolved_project = project_id or PROJECT_ID
-    total_sessions = 28
-    avg_rating = 4.3
-    avg_latency = 2.4
+    total_sessions: Optional[int] = 0
+    avg_rating: Optional[float] = None
+    avg_latency: Optional[float] = None
+    query_errors: Dict[str, str] = {}
 
     try:
         client = bigquery.Client(project=resolved_project)
@@ -4158,7 +4533,9 @@ def get_analytics_summary(project_id: str = PROJECT_ID) -> Dict[str, Any]:
                 if rows[0]["avg_score"] is not None:
                     avg_rating = round(float(rows[0]["avg_score"]), 1)
         except Exception as e:
-            logger.info(f"BigQuery summary ratings notice: {e}")
+            logger.error(f"BigQuery summary ratings query failed: {e}", exc_info=True)
+            total_sessions = None
+            query_errors["customer_ratings"] = _format_user_friendly_error("load customer rating summary", e)
 
         # Query BigQuery telemetry for average latency
         try:
@@ -4171,33 +4548,56 @@ def get_analytics_summary(project_id: str = PROJECT_ID) -> Dict[str, Any]:
             if lat_rows and lat_rows[0]["avg_lat"] is not None:
                 avg_latency = round(float(lat_rows[0]["avg_lat"]), 1)
         except Exception as e:
-            logger.info(f"BigQuery telemetry latency notice: {e}")
+            logger.error(f"BigQuery telemetry latency query failed: {e}", exc_info=True)
+            query_errors["telemetry_latency"] = _format_user_friendly_error("load response latency metrics", e)
     except Exception as e:
-        logger.info(f"BigQuery summary notice: {e}")
+        logger.error(f"BigQuery analytics summary client error: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("load analytics summary metrics", e)
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+            "total_sessions": None,
+            "avg_rating": None,
+            "avg_latency_s": None,
+            "token_savings_percent": None,
+        }
 
-    return {
+    result: Dict[str, Any] = {
+        "status": "ERROR" if len(query_errors) == 2 else ("PARTIAL_ERROR" if query_errors else "SUCCESS"),
         "total_sessions": total_sessions,
         "avg_rating": avg_rating,
         "avg_latency_s": avg_latency,
-        "token_savings_percent": "28%",
+        "token_savings_percent": None,
     }
+    if query_errors:
+        combined_err = " ".join(dict.fromkeys(query_errors.values()))
+        result["errors"] = query_errors
+        result["error"] = combined_err
+        result["user_message"] = combined_err
+    return result
 
 
 def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
-    """Queries BigQuery for chart datasets for the Analytics dashboard."""
+    """Queries BigQuery for chart datasets for the Analytics dashboard.
+
+    Never hides BigQuery failures behind mocked chart datasets; returns empty/zero
+    series for genuinely empty tables and surfaces structured user-friendly errors on failure.
+    """
     resolved_project = project_id or PROJECT_ID
-    ratings_dist = [1, 2, 4, 8, 13]
-    tools_breakdown = [14, 18, 11, 8, 12]
-    latency_labels = ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00"]
-    latency_avg = [2.8, 3.1, 2.4, 2.9, 2.1, 1.9, 1.8]
-    latency_p95 = [4.2, 4.6, 3.8, 4.1, 3.2, 2.9, 2.7]
-    tokens_time_labels = ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00"]
-    tokens_time_input = [1420, 2150, 3100, 3850, 4600, 5120, 4800]
-    tokens_time_output = [210, 320, 280, 240, 290, 270, 250]
-    tokens_time_total = [1630, 2470, 3380, 4090, 4890, 5390, 5050]
-    tokens_labels = ["Turn 1", "Turn 2", "Turn 3", "Turn 4", "Turn 5", "Turn 6"]
-    tokens_input = [140, 220, 310, 390, 470, 520]
-    tokens_output = [65, 85, 55, 48, 42, 38]
+    ratings_dist = [0, 0, 0, 0, 0]
+    tools_breakdown = [0, 0, 0, 0, 0]
+    latency_labels: List[str] = []
+    latency_avg: List[float] = []
+    latency_p95: List[float] = []
+    tokens_time_labels: List[str] = []
+    tokens_time_input: List[int] = []
+    tokens_time_output: List[int] = []
+    tokens_time_total: List[int] = []
+    tokens_labels: List[str] = []
+    tokens_input: List[int] = []
+    tokens_output: List[int] = []
+    chart_errors: Dict[str, str] = {}
 
     try:
         client = bigquery.Client(project=resolved_project)
@@ -4218,10 +4618,10 @@ def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
                 r = int(row["rating"])
                 if 1 <= r <= 5:
                     counts[r] = int(row["cnt"])
-            if sum(counts.values()) > 0:
-                ratings_dist = [counts[1], counts[2], counts[3], counts[4], counts[5]]
+            ratings_dist = [counts[1], counts[2], counts[3], counts[4], counts[5]]
         except Exception as e:
-            logger.info(f"BigQuery ratings chart query notice: {e}")
+            logger.error(f"BigQuery ratings chart query failed: {e}", exc_info=True)
+            chart_errors["ratings_dist"] = _format_user_friendly_error("load ratings distribution chart", e)
 
         # 2. Tools breakdown from agent_telemetry.v_tool_completed
         tool_keys = [
@@ -4242,10 +4642,10 @@ def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
                 tname = row["tool_name"]
                 if tname in tool_counts:
                     tool_counts[tname] = int(row["cnt"])
-            if sum(tool_counts.values()) > 0:
-                tools_breakdown = [tool_counts[k] for k in tool_keys]
+            tools_breakdown = [tool_counts[k] for k in tool_keys]
         except Exception as e:
-            logger.info(f"BigQuery tools view query notice: {e}")
+            logger.error(f"BigQuery tools breakdown chart query failed: {e}", exc_info=True)
+            chart_errors["tools_breakdown"] = _format_user_friendly_error("load tool usage breakdown chart", e)
 
         # 3. Latency timeline from agent_telemetry.v_llm_response
         try:
@@ -4276,7 +4676,8 @@ def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
                 latency_avg = [float(r["avg_s"]) for r in lat_rows]
                 latency_p95 = [float(r["p95_s"]) for r in lat_rows]
         except Exception as e:
-            logger.info(f"BigQuery latency view query notice: {e}")
+            logger.error(f"BigQuery latency timeline chart query failed: {e}", exc_info=True)
+            chart_errors["latency_timeline"] = _format_user_friendly_error("load latency timeline chart", e)
 
         # 4. Token consumption over time timeline from agent_telemetry.v_llm_response
         try:
@@ -4310,7 +4711,8 @@ def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
                 tokens_time_output = [int(r["completion_tokens"]) for r in token_time_rows]
                 tokens_time_total = [int(r["total_tokens"]) for r in token_time_rows]
         except Exception as e:
-            logger.info(f"BigQuery tokens timeline view query notice: {e}")
+            logger.error(f"BigQuery tokens timeline chart query failed: {e}", exc_info=True)
+            chart_errors["tokens_timeline"] = _format_user_friendly_error("load token usage timeline chart", e)
 
         # 5. Token usage per turn from agent_telemetry.v_llm_response
         try:
@@ -4352,10 +4754,24 @@ def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
                 tokens_input = [int(r["usage_prompt_tokens"]) for r in token_rows]
                 tokens_output = [int(r["usage_completion_tokens"]) for r in token_rows]
         except Exception as e:
-            logger.info(f"BigQuery tokens view query notice: {e}")
+            logger.error(f"BigQuery tokens by turn chart query failed: {e}", exc_info=True)
+            chart_errors["tokens_by_turn"] = _format_user_friendly_error("load token usage by turn chart", e)
 
     except Exception as e:
-        logger.info(f"BigQuery ratings chart notice: {e}")
+        logger.error(f"BigQuery analytics charts client error: {e}", exc_info=True)
+        friendly_msg = _format_user_friendly_error("load analytics charts", e)
+        empty_tokens = {"labels": [], "input_tokens": [], "output_tokens": [], "total_tokens": []}
+        return {
+            "status": "ERROR",
+            "error": friendly_msg,
+            "user_message": friendly_msg,
+            "ratings_dist": [0, 0, 0, 0, 0],
+            "latency_timeline": {"labels": [], "avg": [], "p95": []},
+            "tokens_timeline": empty_tokens,
+            "tokens_over_time": dict(empty_tokens),
+            "tokens_by_turn": {"labels": [], "input_tokens": [], "output_tokens": []},
+            "tools_breakdown": [0, 0, 0, 0, 0],
+        }
 
     tokens_time_data = {
         "labels": tokens_time_labels,
@@ -4364,7 +4780,15 @@ def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
         "total_tokens": tokens_time_total,
     }
 
-    return {
+    if len(chart_errors) == 5:
+        overall_status = "ERROR"
+    elif chart_errors:
+        overall_status = "PARTIAL_ERROR"
+    else:
+        overall_status = "SUCCESS"
+
+    result: Dict[str, Any] = {
+        "status": overall_status,
         "ratings_dist": ratings_dist,
         "latency_timeline": {
             "labels": latency_labels,
@@ -4380,6 +4804,12 @@ def get_analytics_charts(project_id: str = PROJECT_ID) -> Dict[str, Any]:
         },
         "tools_breakdown": tools_breakdown,
     }
+    if chart_errors:
+        combined_err = " ".join(dict.fromkeys(chart_errors.values()))
+        result["errors"] = chart_errors
+        result["error"] = combined_err
+        result["user_message"] = combined_err
+    return result
 
 
 # Assemble tools including BigQuery AI pushdown, on-the-fly SQL execution, and skill capabilities
@@ -4399,11 +4829,15 @@ if _skill_toolset is not None:
     _auditor_tools.append(_skill_toolset)
 
 _DIRECT_TOOL_ROUTING_INSTRUCTION = (
-    "\n\n## Direct Tool Invocation\n"
+    "\n\n## Direct Tool Invocation & Error Handling Policy\n"
     "When asked to run `get_analytics_summary`, `get_analytics_charts`, "
     "`get_default_audit_queries`, `query_customer_analysis_static_bq`, "
     "`process_customer_analysis_query`, or `run_audit_pipeline`, "
-    "invoke that exact tool immediately without running unnecessary extra queries."
+    "invoke that exact tool immediately without running unnecessary extra queries.\n"
+    "NEVER hide tool errors behind mocked data, placeholder numbers, or fabricated activity. "
+    "If any tool returns `status: \"ERROR\"` or `status: \"PARTIAL_ERROR\"`, clearly communicate "
+    "the user-friendly error message to the user without inventing missing metrics, charts, or findings, "
+    "and without exposing raw stack traces or internal jargon."
 )
 
 # ADK 2.0 Auditor Agent Definition

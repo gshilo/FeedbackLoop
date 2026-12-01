@@ -158,10 +158,11 @@ class TestGetAnalyticsSummary(unittest.TestCase):
         self.assertEqual(
             result,
             {
+                "status": "SUCCESS",
                 "total_sessions": 42,
                 "avg_rating": 4.7,
                 "avg_latency_s": 1.8,
-                "token_savings_percent": "28%",
+                "token_savings_percent": None,
             },
         )
         json.dumps(result)
@@ -184,14 +185,15 @@ class TestGetAnalyticsSummary(unittest.TestCase):
 
         self.assertEqual(
             set(result.keys()),
-            {"total_sessions", "avg_rating", "avg_latency_s", "token_savings_percent"},
+            {"status", "total_sessions", "avg_rating", "avg_latency_s", "token_savings_percent"},
         )
+        self.assertEqual(result["status"], "SUCCESS")
         self.assertEqual(result["total_sessions"], 0)
-        self.assertEqual(result["avg_rating"], 4.3)
-        self.assertEqual(result["avg_latency_s"], 2.4)
-        self.assertEqual(result["token_savings_percent"], "28%")
+        self.assertIsNone(result["avg_rating"])
+        self.assertIsNone(result["avg_latency_s"])
+        self.assertIsNone(result["token_savings_percent"])
 
-    def test_summary_404_tables_graceful(self) -> None:
+    def test_summary_404_tables_surfaces_user_friendly_error(self) -> None:
         fake_client = mock.MagicMock()
         fake_client.query.side_effect = Exception("404 Not found: Table demo.customer_ratings")
 
@@ -199,15 +201,15 @@ class TestGetAnalyticsSummary(unittest.TestCase):
              mock.patch.object(auditor.bigquery, "QueryJobConfig", return_value=mock.sentinel.cfg):
             result = auditor.get_analytics_summary("proj-missing")
 
-        self.assertEqual(
-            result,
-            {
-                "total_sessions": 28,
-                "avg_rating": 4.3,
-                "avg_latency_s": 2.4,
-                "token_savings_percent": "28%",
-            },
-        )
+        self.assertEqual(result["status"], "ERROR")
+        self.assertIsNone(result["total_sessions"])
+        self.assertIsNone(result["avg_rating"])
+        self.assertIsNone(result["avg_latency_s"])
+        self.assertIn("error", result)
+        self.assertIn("user_message", result)
+        self.assertIn("not available", result["error"].lower())
+        self.assertNotIn("Table demo.customer_ratings", result["error"])
+        json.dumps(result)
 
 
 class TestGetAnalyticsCharts(unittest.TestCase):
@@ -266,6 +268,7 @@ class TestGetAnalyticsCharts(unittest.TestCase):
         self.assertEqual(
             set(result.keys()),
             {
+                "status",
                 "ratings_dist",
                 "latency_timeline",
                 "tokens_timeline",
@@ -274,6 +277,7 @@ class TestGetAnalyticsCharts(unittest.TestCase):
                 "tools_breakdown",
             },
         )
+        self.assertEqual(result["status"], "SUCCESS")
         self.assertEqual(result["ratings_dist"], [2, 0, 0, 5, 10])
         self.assertEqual(result["tools_breakdown"], [7, 0, 0, 3, 0])
         self.assertEqual(
@@ -303,7 +307,7 @@ class TestGetAnalyticsCharts(unittest.TestCase):
         )
         json.dumps(result)
 
-    def test_charts_empty_tables_returns_defaults(self) -> None:
+    def test_charts_empty_tables_returns_empty_series(self) -> None:
         fake_client = mock.MagicMock()
         fake_client.query.return_value = _FakeQueryJob([])
 
@@ -311,13 +315,14 @@ class TestGetAnalyticsCharts(unittest.TestCase):
              mock.patch.object(auditor.bigquery, "QueryJobConfig", return_value=mock.sentinel.cfg):
             result = auditor.get_analytics_charts("proj-empty")
 
-        self.assertEqual(result["ratings_dist"], [1, 2, 4, 8, 13])
-        self.assertEqual(result["tools_breakdown"], [14, 18, 11, 8, 12])
-        self.assertEqual(len(result["latency_timeline"]["labels"]), 7)
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertEqual(result["ratings_dist"], [0, 0, 0, 0, 0])
+        self.assertEqual(result["tools_breakdown"], [0, 0, 0, 0, 0])
+        self.assertEqual(result["latency_timeline"], {"labels": [], "avg": [], "p95": []})
         self.assertEqual(result["tokens_timeline"], result["tokens_over_time"])
-        self.assertEqual(len(result["tokens_by_turn"]["labels"]), 6)
+        self.assertEqual(result["tokens_by_turn"], {"labels": [], "input_tokens": [], "output_tokens": []})
 
-    def test_charts_partial_404_still_returns_other_charts(self) -> None:
+    def test_charts_partial_404_surfaces_partial_error_without_mock_data(self) -> None:
         fake_client = mock.MagicMock()
 
         def _fake_query(sql, job_config=None, location=None):
@@ -333,20 +338,22 @@ class TestGetAnalyticsCharts(unittest.TestCase):
              mock.patch.object(auditor.bigquery, "QueryJobConfig", return_value=mock.sentinel.cfg):
             result = auditor.get_analytics_charts("proj-partial-404")
 
-        # Ratings fell back to default, tools used live data, latency/tokens fell back cleanly
-        self.assertEqual(result["ratings_dist"], [1, 2, 4, 8, 13])
+        # Failed charts must NOT contain mocked data; live tools data is preserved and errors are surfaced
+        self.assertEqual(result["status"], "PARTIAL_ERROR")
+        self.assertIn("error", result)
+        self.assertIn("errors", result)
+        self.assertIn("ratings_dist", result["errors"])
+        self.assertNotIn("Table demo.customer_ratings", result["error"])
+        self.assertEqual(result["ratings_dist"], [0, 0, 0, 0, 0])
         self.assertEqual(result["tools_breakdown"], [0, 9, 0, 0, 0])
+        self.assertEqual(result["latency_timeline"], {"labels": [], "avg": [], "p95": []})
         self.assertEqual(
-            set(result["latency_timeline"].keys()),
-            {"labels", "avg", "p95"},
+            result["tokens_over_time"],
+            {"labels": [], "input_tokens": [], "output_tokens": [], "total_tokens": []},
         )
         self.assertEqual(
-            set(result["tokens_over_time"].keys()),
-            {"labels", "input_tokens", "output_tokens", "total_tokens"},
-        )
-        self.assertEqual(
-            set(result["tokens_by_turn"].keys()),
-            {"labels", "input_tokens", "output_tokens"},
+            result["tokens_by_turn"],
+            {"labels": [], "input_tokens": [], "output_tokens": []},
         )
         json.dumps(result)
 
