@@ -1,13 +1,13 @@
 # Frontend Web Application Orchestration (AGENT.md)
 
 ## 1. System Role & Responsibilities
-The **Frontend Web Application** orchestrates the end-to-end feedback loop demonstration:
-1. Coordinates live interactions between the **Customer Simulator Agent** and **Customer Service Agent**.
+The **Frontend Web Application** is a pure orchestration and presentation layer. **It never interacts directly with BigQuery** (no `google-cloud-bigquery` dependency, no direct SQL queries, and no BigQuery IAM roles on the frontend service account). Instead, it communicates exclusively with the three deployed **Vertex AI Agent Engine** agents and presents their outputs to the end user:
+1. Coordinates live interactions between the **Customer Simulator Agent** (`CUSTOMER_AGENT_ID`) and **Customer Service Agent** (`CUSTOMER_SERVICE_AGENT_ID`).
 2. Streams real-time turns to the browser over **Server-Sent Events (SSE)** with authentic human chat pacing (~5–7s per turn, with animated typing indicators and live status updates).
-3. Facilitates interactive manual termination ("End conversation") that triggers customer feedback persistence.
-4. Triggers the **Auditor Agent** and renders findings along with generated OKF rules.
-5. Ingests telemetry and CSAT metrics from BigQuery and renders interactive analytics charts using **Chart.js**.
-6. Enforces human-like response sanitization (`_sanitize_human_service_text`) capping customer service agent messages to 2–3 sentences and stripping bolding (`**`) and em/en/double-dashes (`—`, `–`, `--`), while aligning its dynamic service turn fallback (`_generate_dynamic_service_turn_static`) with strict baseline gatekeeping/friction pre-Audit and proactive resolution when Dynamic OKF Directives are active.
+3. Facilitates interactive manual termination ("End conversation") that delegates customer evaluation and rating persistence exclusively to the **Customer Simulator Agent**.
+4. Delegates all **Auditor Agent** (`AUDITOR_AGENT_ID`) operations—audit pipeline execution (`run_audit_pipeline`), default audit queries (`get_default_audit_queries`), customer analysis dashboard (`query_customer_analysis_static_bq`), natural-language customer analysis queries (`process_customer_analysis_query`), and Tab 2 analytics (`get_analytics_summary`, `get_analytics_charts`)—to the deployed Auditor Agent and renders its structured output using **Chart.js** and **A2UI 0.9.1**.
+5. Delegates `/api/agent/instructions` directly to the deployed **Customer Service Agent**'s `get_instructions` tool.
+6. Enforces human-like response sanitization (`_sanitize_human_service_text`) capping customer service agent messages to 2–3 sentences and stripping bolding (`**`) and em/en/double-dashes (`—`, `–`, `--`).
 
 ---
 
@@ -34,16 +34,16 @@ Triggers and reports status of the 2-slot background dialog pre-warming pool (`P
 
 ### Tab 1: Live Conversation & Auditor Workspace
 * **Start conversation:** Pops a pre-warmed dialog slot (`< 50ms` response time), renders the customer's opening message (Turn 1) in `~0.3s` and the pre-warmed Customer Service reply (Turn 2) in `~1.5s`, and streams Turn 3+ live while overlapping LLM generation with the current turn's typing animation. Displays animated typing indicators while agents formulate replies.
-* **End conversation:** Triggers immediate graceful abortion, prompting the customer agent to evaluate the interaction up to that point and persist its rating to BigQuery `demo.customer_ratings`.
-* **Show instructions:** Queries `/api/agent/instructions` to retrieve the Customer Service Agent's full system prompt—including dynamic OKF rules loaded from `dynamic_context.md` on the `main` branch of GitHub repository `gshilo/experthub_context` (authenticated via Secret Manager `github-deploy-key`) and behavioral style constraints—and renders them in an interactive modal with copy functionality and status badges, as well as an inline viewer.
-* **Run Auditor Agent:** Calls the Auditor pipeline on demand, displays detected policy/latency issues, token optimization metrics, and synchronizes merged OKF rules to `dynamic_context.md` on the `new_version` branch of `gshilo/experthub_context` via Git over SSH using the `github-deploy-key` secret from Secret Manager (awaiting human review before merging to `main`). Displays branch badge (`new_version` / `main`), review status, and GitHub synchronization status.
+* **End conversation:** Triggers immediate graceful abortion, prompting the **Customer Simulator Agent** to evaluate the interaction up to that point and persist its rating via its own tools.
+* **Show instructions:** Queries `/api/agent/instructions`, which delegates to the deployed **Customer Service Agent**'s `get_instructions` tool on Vertex AI Agent Engine to retrieve its full system prompt—including dynamic OKF rules loaded from `dynamic_context.md` on the `main` branch of GitHub repository `gshilo/experthub_context` (authenticated via Secret Manager `github-deploy-key`) and behavioral style constraints—and renders them in an interactive modal with copy functionality and status badges, as well as an inline viewer.
+* **Run Auditor Agent:** Invokes the deployed **Auditor Agent**'s `run_audit_pipeline` tool on demand, displays detected policy/latency issues, token optimization metrics, and synchronizes merged OKF rules to `dynamic_context.md` on the `new_version` branch of `gshilo/experthub_context` via Git over SSH using the `github-deploy-key` secret from Secret Manager (awaiting human review before merging to `main`). Displays branch badge (`new_version` / `main`), review status, and GitHub synchronization status.
 
 ### Tab 2: Telemetry & Analytics Dashboard
-* **CSAT Distribution:** Bar chart showing 1 to 5 star rating counts.
+* **CSAT Distribution:** Bar chart showing 1 to 5 star rating counts (fetched from the **Auditor Agent** via `get_analytics_charts`).
 * **Latency over Time:** Line chart displaying turn response times and 95th percentile latency.
 * **Token Consumption:** Bar chart contrasting input vs. output token counts.
 * **Tool Usage Breakdown:** Donut chart illustrating calls to catalog search, order lookup, warranty policy, and return initiation tools.
-* **Auto-Refresh Toggle:** Automatically refreshes BigQuery metrics every 15 seconds.
+* **Auto-Refresh Toggle:** Automatically refreshes metrics from the **Auditor Agent** (`get_analytics_summary` and `get_analytics_charts`) every 15 seconds.
 
 ### Tab 3: Customer Analysis (Auditor AI & A2UI 0.9.1)
 * **Static Dashboard (Top Section):**

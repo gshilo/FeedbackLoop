@@ -52,8 +52,6 @@ flowchart TD
 
 ## 2. End-to-End Data Flow
 
-## 2. End-to-End Data Flow
-
 1. **Live Customer Interaction (Dynamic & Human-Like Simulation):**
    * The user clicks **"Start conversation"** in the web interface.
    * The **Customer Simulator Agent** dynamically generates a completely novel customer persona live via `gemini-3.8-flash` on every trigger across 20+ problem categories, 22 product domains, and real-world stakes.
@@ -112,13 +110,13 @@ google-adk>=1.18.0
 ├── README.md                          # Root documentation + Mermaid architecture diagram
 ├── AGENT.md                           # Master agent ecosystem specification & Secret Manager auth
 ├── PLAN.md                            # Autonomous build and deployment specification
-├── deploy_terraform.sh                # Executable script automating full Terraform deployment
+├── deploy_terraform.sh                # Automated end-to-end Terraform deployment script
+├── reset_demo_state.py                # Safe demo reset utility (BigQuery TRUNCATE + GitHub OKF reset)
 ├── terraform/                         # Terraform Infrastructure as Code configuration
 │   ├── versions.tf                    # Provider versions and Terraform baseline
 │   ├── variables.tf                   # Input variables, defaults, and type definitions
 │   ├── main.tf                        # APIs, IAM, BigQuery, Secrets, Artifact Registry, Cloud Run
-│   ├── outputs.tf                     # Deployed URLs, BigQuery tables, and Agent IDs
-│   ├── terraform.tfvars               # Active project parameter assignments
+│   ├── outputs.tf                     # Deployed URLs, BigQuery tables/connections, and Agent IDs
 │   ├── terraform.tfvars.example       # Template parameter file
 │   └── README.md                      # Detailed Terraform usage guide
 ├── customer_service_agent/
@@ -178,153 +176,137 @@ google-adk>=1.18.0
 
 ---
 
-## 6. Google Cloud Deployment
+## 6. Clean-Project Deployment with Terraform (`deploy_terraform.sh`)
 
-### Step-by-Step Student CLI Deployment (`deploy_all.sh`)
-The [`deploy_all.sh`](file:///home/admin_gshilo_altostrat_com/experthub/deploy_all.sh) file is organized as a flat, sequential guide designed for students to copy and paste one command at a time directly into Google Cloud Shell (or terminal), without loops or subshells:
+The entire system can be cloned and deployed into a brand-new, empty Google Cloud project with a single command using `./deploy_terraform.sh` and the Infrastructure as Code configuration in `terraform/` (see [`terraform/README.md`](terraform/README.md) for the full variable and output reference).
 
-1. **Set Environment Variables:** Export `PROJECT_ID`, `REGION`, `GEMINI_API_KEY`, `GITHUB_DEPLOY_KEY_FILE`.
-2. **Enable APIs & IAM:** Run `gcloud services enable` and individual role bindings.
-3. **Provision Secrets:** Create Secret Manager secrets (`gemini-api-key` and `github-deploy-key`).
-4. **Setup BigQuery:** Create datasets (`demo`, `agent_telemetry`), native `demo.customer_ratings` table, and Vertex AI connection.
-5. **Install Dependencies & Deploy Agents:** Activate virtual environment, install requirements, and deploy agents to Vertex AI Agent Engine.
-6. **Deploy Frontend:** Deploy Cloud Run web service via `gcloud run deploy --source .`.
+### Prerequisites
 
----
+Install and authenticate the following tools before deploying:
 
-### Prerequisites & IAM Roles
-Ensure the deployment service account or user account has the following IAM roles in project `experthub-510907`:
-* `roles/aiplatform.admin`
-* `roles/bigquery.admin`
-* `roles/secretmanager.admin`
-* `roles/run.admin`
-* `roles/serviceusage.serviceUsageAdmin`
+* [Terraform](https://developer.hashicorp.com/terraform/downloads) ≥ v1.5.0 (`terraform`)
+* [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) (`gcloud`) and the BigQuery CLI (`bq`)
+* Python 3.10+ (`python3` with `venv`)
+* A Google Cloud project with **billing enabled** and IAM permissions to enable APIs and provision resources (`roles/owner` or admin roles for Vertex AI, BigQuery, Secret Manager, Cloud Run, Artifact Registry, Cloud Build, IAM, and Service Usage).
+
+Authenticate both the `gcloud` CLI and Application Default Credentials (required by Terraform and the Python ADK deployment scripts):
 
 ```bash
-# Set default project
-gcloud config set project experthub-510907
-
-# Enable required Google Cloud APIs
-gcloud services enable \
-    aiplatform.googleapis.com \
-    run.googleapis.com \
-    secretmanager.googleapis.com \
-    bigquery.googleapis.com \
-    cloudbuild.googleapis.com \
-    artifactregistry.googleapis.com
+gcloud auth login
+gcloud auth application-default login
 ```
 
-### Secret Manager Credential Provisioning (Zero-Hardcoding Policy)
-All credentials are securely resolved at runtime from Secret Manager and are never hardcoded:
+### Quick Start (Brand-New GCP Project)
+
+Clone the repository and run `./deploy_terraform.sh` from the repository root:
 
 ```bash
-# 1. Provision Gemini API Key for model inference
-echo -n "YOUR_GEMINI_API_KEY" | gcloud secrets create gemini-api-key \
-    --data-file=- \
-    --replication-policy="automatic"
+git clone <YOUR_REPO_URL>
+cd experthub
 
-# 2. Provision SSH Deploy Key for Git OKF rule synchronization
-gcloud secrets create github-deploy-key \
-    --data-file=/path/to/id_ed25519 \
-    --replication-policy="automatic"
-
-# 3. (Optional) Provision GitHub Personal Access Token (REST fallback)
-echo -n "YOUR_GITHUB_PAT" | gcloud secrets create github-pat \
-    --data-file=- \
-    --replication-policy="automatic"
+./deploy_terraform.sh \
+  --project <YOUR_PROJECT_ID> \
+  --github-deploy-key-file /path/to/id_ed25519 \
+  --gemini-api-key "YOUR_GEMINI_API_KEY" \
+  -y
 ```
 
+On a clean project, `./deploy_terraform.sh` automatically:
+1. Validates `terraform`, `gcloud`, `bq`, `python3`, and active `gcloud` + ADC authentication.
+2. Generates a non-secret `terraform/terraform.tfvars` (if none exists) and selects a per-project Terraform workspace (`<YOUR_PROJECT_ID>`).
+3. Imports any pre-existing GCP resources into Terraform state (making re-runs idempotent).
+4. Auto-enables Cloud Build if the frontend image is not yet present in Artifact Registry, deploys all three Vertex AI Agent Engine agents, and synchronizes their Reasoning Engine IDs into Cloud Run.
+5. Prints the public Cloud Run `frontend_url` and health-check command upon completion.
 
-### Deploy / Redeploy Agents to Vertex AI Agent Engine
-In order to enable logging and Observability settings in Agent Engine, verify that all agents specify `google-cloud-aiplatform[agent_engines] ≥ v1.126.1` and `google-adk ≥ v1.18.0` before deploying, and deploy with `--otel_to_cloud`:
+### `deploy_terraform.sh` Options
 
-```bash
-# 1. Deploy / Redeploy Customer Service Agent
-python customer_service_agent/deploy.py --project=experthub-510907 --region=us-central1 --otel_to_cloud
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-p`, `--project ID` | `GOOGLE_CLOUD_PROJECT`, `terraform.tfvars`, or `gcloud` config | Target Google Cloud Project ID. |
+| `--region REGION` | `us-central1` | GCP region for Cloud Run, Artifact Registry, and Vertex AI. |
+| `--bq-location LOCATION` | `US` | BigQuery dataset and Gemini connection location. |
+| `--artifact-repo REPO` | `cloud-run-source-deploy` | Artifact Registry Docker repository ID. |
+| `--service-name NAME` | `experthub-frontend` | Cloud Run frontend service name. |
+| `--github-deploy-key-file PATH` | *(optional)* | Path to SSH private deploy key file for GitHub OKF sync (passed via `TF_VAR_github_deploy_key`; never written to `terraform.tfvars`). |
+| `--gemini-api-key KEY` | *(optional)* | Optional Gemini API key fallback (passed via `TF_VAR_gemini_api_key`; never written to `terraform.tfvars`). |
+| `-y`, `--auto-approve` | `false` | Apply Terraform changes without interactive confirmation. |
+| `--build-image` | auto-enabled if missing | Force a Cloud Build rebuild of the frontend container image. |
+| `--deploy-agents` | `true` | Deploy/update the three Vertex AI Agent Engine agents. |
+| `--skip-agents` | `false` | Skip Vertex AI Agent Engine deploy scripts (infrastructure/frontend only). |
+| `--plan-only` | `false` | Run `terraform plan` and exit without applying changes. |
+| `-h`, `--help` | — | Display usage and all available options. |
 
-# 2. Deploy / Redeploy Customer Simulator Agent
-python customer_agent/deploy.py --project=experthub-510907 --region=us-central1 --otel_to_cloud
+### What Terraform Provisions
 
-# 3. Deploy / Redeploy Auditor Agent
-python auditor_agent/deploy.py --project=experthub-510907 --region=us-central1 --otel_to_cloud
-```
+Running `./deploy_terraform.sh` (or `terraform apply` inside `terraform/`) provisions and wires together:
 
-### Deploy Frontend to Google Cloud Run
-```bash
-gcloud run deploy experthub-frontend \
-    --source . \
-    --region us-central1 \
-    --project experthub-510907 \
-    --allow-unauthenticated \
-    --set-env-vars GOOGLE_CLOUD_PROJECT=experthub-510907,GCP_REGION=us-central1
-```
-
----
-
-## 7. Terraform Infrastructure as Code (Deploy Whole Demo)
-
-The complete demo infrastructure is codified in the [`terraform/`](file:///home/admin_gshilo_altostrat_com/experthub/terraform) directory and can be deployed with a single command.
-
-### Automated One-Click Deployment Script
-Run the automated script from the repository root:
-```bash
-# Preview changes
-./deploy_terraform.sh --plan-only
-
-# Apply deployment
-./deploy_terraform.sh -y
-```
-
-Optional flags:
-* `--build-image`: Automatically compiles the frontend container image with Cloud Build.
-* `--deploy-agents`: Automatically invokes agent deployment scripts to Vertex AI Agent Engine.
+1. **Google Cloud APIs:** Enables `aiplatform`, `run`, `secretmanager`, `bigquery`, `bigqueryconnection`, `bigquerystorage`, `cloudbuild`, `artifactregistry`, `cloudresourcemanager`, `compute`, `iam`, `serviceusage`, `storage`, `logging`, `monitoring`, `cloudtrace`, `telemetry`, and conditionally `iap` when `enable_iap = true`.
+2. **IAM Roles:** Grants required roles to both the Cloud Run application service account (`<project-number>-compute@developer.gserviceaccount.com` by default, or a dedicated `experthub-app-sa`) and the Vertex AI Reasoning Engine service agent (`service-<project-number>@gcp-sa-aiplatform-re.iam.gserviceaccount.com`).
+3. **BigQuery Datasets, Table & Vertex AI Connection:** Creates datasets `agent_telemetry` and `demo`, table `demo.customer_ratings`, and Cloud Resource connection `us.gemini` (with `roles/aiplatform.user` granted to its connection service account for BigQuery `AI.*` SQL functions).
+4. **Secret Manager:** Creates secrets `github-deploy-key` and `gemini-api-key`, binds secret accessor permissions, and optionally creates secret versions when values are supplied.
+5. **Artifact Registry & Cloud Build:** Creates the Docker repository (`cloud-run-source-deploy` by default) and builds/pushes the frontend container image via Cloud Build (`BUILD_REVISION_HASH` triggers a fresh Cloud Run revision on rebuilds).
+6. **Vertex AI Agent Engine (3 Agents):** Deploys `customer_service_agent`, `customer_agent`, and `auditor_agent` with OpenTelemetry cloud export enabled (`--otel_to_cloud`).
+7. **Cloud Run Frontend:** Deploys `experthub-frontend` with always-allocated CPU (`cpu_idle = false`), Vertex AI environment variables, Agent Engine IDs, and optional Identity-Aware Proxy protection (`enable_iap = true`, `iap_members = [...]`).
 
 ### Native Terraform Workflow
+
+You can also invoke Terraform directly from the `terraform/` directory:
+
 ```bash
 cd terraform
-
-# 1. Initialize providers
+cp terraform.tfvars.example terraform.tfvars
 terraform init
-
-# 2. Plan changes
-terraform plan
-
-# 3. Apply infrastructure
-terraform apply -auto-approve
+terraform workspace select -or-create <YOUR_PROJECT_ID>
+terraform plan -var="project_id=<YOUR_PROJECT_ID>"
+terraform apply -var="project_id=<YOUR_PROJECT_ID>"
 ```
 
-### Deployed Outputs
-Upon completion, Terraform exposes:
-* `frontend_url`: `https://experthub-frontend-t5mmwhc23a-uc.a.run.app`
-* `bigquery_datasets`: `agent_telemetry`, `demo`
-* `customer_ratings_table`: `demo.customer_ratings`
-* `secret_manager_github_pat`: `projects/537563976049/secrets/github-pat`
-* `vertex_ai_agent_ids`: Configured Reasoning Engine IDs for all three agents
+Key Terraform outputs include `frontend_url`, `bigquery_datasets`, `customer_ratings_table`, `bq_gemini_connection_id`, `secret_manager_github_deploy_key`, `secret_manager_gemini_api_key`, `artifact_registry_repository`, `service_account_email`, and `vertex_ai_agent_ids`.
+
+### Deployment Notes
+
+* **Secrets (`github-deploy-key` & `gemini-api-key`):** Credentials are never hardcoded or written to `terraform.tfvars`. Supply them at deploy time via `--github-deploy-key-file` / `--gemini-api-key` or `TF_VAR_github_deploy_key` / `TF_VAR_gemini_api_key` environment variables, or add secret versions after provisioning:
+  ```bash
+  gcloud secrets versions add github-deploy-key \
+    --data-file=/path/to/id_ed25519 \
+    --project=<YOUR_PROJECT_ID>
+
+  printf '%s' "YOUR_GEMINI_API_KEY" | gcloud secrets versions add gemini-api-key \
+    --data-file=- \
+    --project=<YOUR_PROJECT_ID>
+  ```
+  *(Vertex AI is enabled by default for inference; `gemini-api-key` is only needed as a fallback.)*
+* **OKF GitHub Repository (`gshilo/experthub_context`) for Forks / New Projects:** By default, the Customer Service Agent, Auditor Agent, and `reset_demo_state.py` synchronize `dynamic_context.md` with `gshilo/experthub_context` over SSH using `github-deploy-key`. If you are deploying a fork or want an isolated context store for your own GCP project, create your own GitHub repository with `main` and `new_version` branches, register a **write-enabled SSH deploy key** on that repository, store its private key in `github-deploy-key`, and update the repository URL references accordingly.
+* **Manual / Step-by-Step Alternative:** For classroom or walkthrough environments, [`deploy_all.sh`](deploy_all.sh) provides a flat sequential command guide, and individual agents can be redeployed directly with `python <agent_dir>/deploy.py --project=<YOUR_PROJECT_ID> --region=us-central1 --otel_to_cloud`.
 
 ---
 
-## 8. Reset Demo State (Run Fresh Demo)
+## 7. Reset Demo State (Run Fresh Demo)
+
+> [!WARNING]
+> **Always use `reset_demo_state.py` (`TRUNCATE TABLE`) to clear demo data.** Do **not** delete/recreate the `agent_telemetry` dataset or drop `agent_telemetry.agent_events` while Vertex AI Agent Engine is warm. The ADK `BigQueryAgentAnalyticsPlugin` caches table creation in-process, so dropping or recreating the dataset/table underneath warm agent instances causes subsequent BigQuery Storage Write API writes to fail with `403` errors.
 
 To reset the demo environment to a clean slate:
+
 ```bash
 # Preview what will be reset (both BigQuery and Git by default)
-python3 reset_demo_state.py --dry-run
+python3 reset_demo_state.py --project <YOUR_PROJECT_ID> --dry-run
 
 # Run full reset with interactive confirmation prompt
-python3 reset_demo_state.py
+python3 reset_demo_state.py --project <YOUR_PROJECT_ID>
 
 # Run full reset automatically without confirmation
-python3 reset_demo_state.py -y
+python3 reset_demo_state.py --project <YOUR_PROJECT_ID> -y
 
 # Reset ONLY BigQuery tables
-python3 reset_demo_state.py --bq-only -y
+python3 reset_demo_state.py --project <YOUR_PROJECT_ID> --bq-only -y
 
 # Reset ONLY GitHub OKF dynamic context branches (new_version and main)
-python3 reset_demo_state.py --git-only -y
+python3 reset_demo_state.py --project <YOUR_PROJECT_ID> --git-only -y
 ```
 
 This utility supports:
-1. **BigQuery Truncation (`--bq-only` or default):** Truncates BigQuery tables `demo.customer_ratings` and `agent_telemetry.agent_events` (preserving schema, clustering, and partitioning).
+1. **BigQuery Truncation (`--bq-only` or default):** Executes `TRUNCATE TABLE` on `demo.customer_ratings` and `agent_telemetry.agent_events` (preserving schema, clustering, partitioning, and warm Agent Engine write streams, and skipping gracefully if a table has not been lazily created yet).
 2. **GitHub Context Reset (`--git-only` or default):** Uses Secret Manager `github-deploy-key` to clear `dynamic_context.md` from branch `new_version` in `gshilo/experthub_context`, merge into `main`, and push both branches to restore the agent to baseline demeanor.
 
 

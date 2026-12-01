@@ -1,7 +1,8 @@
 """Flask backend for ApexHome & Electro Self-Improving Agent Demo.
 
 Orchestrates live customer-support simulations over SSE and polling,
-triggers the Auditor Agent pipeline, and queries BigQuery telemetry and ratings for the dashboard.
+and delegates all conversation, auditing, customer analysis, and analytics
+operations exclusively to the three deployed Vertex AI Agent Engine agents.
 """
 
 from __future__ import annotations
@@ -46,7 +47,6 @@ def _resolve_project_id() -> str:
 
 PROJECT_ID = _resolve_project_id()
 GCP_REGION = os.environ.get("GCP_REGION", "us-central1").strip()
-BQ_LOCATION = os.environ.get("BQ_LOCATION", "US")
 CUSTOMER_SERVICE_AGENT_ID = os.environ.get("CUSTOMER_SERVICE_AGENT_ID", "").strip()
 CUSTOMER_AGENT_ID = os.environ.get("CUSTOMER_AGENT_ID", "").strip()
 AUDITOR_AGENT_ID = os.environ.get("AUDITOR_AGENT_ID", "").strip()
@@ -86,611 +86,165 @@ def ensure_gemini_api_key(project_id: str = PROJECT_ID) -> Optional[str]:
 ensure_gemini_api_key(PROJECT_ID)
 
 # =====================================================================
-# Safe Import with Robust Fallbacks
+# Lazy Local-Dev Agent Fallbacks (Used ONLY when *_AGENT_ID is unset)
 # =====================================================================
-try:
-    from customer_agent.agent import (
-        PERSONA_CATALOG,
-        _procedural_fallback_persona,
-        generate_customer_persona,
-        generate_customer_turn,
-        evaluate_customer_experience,
-        write_customer_rating_to_bigquery,
+_FALLBACK_PERSONA_CATALOG: List[Dict[str, Any]] = [
+    {
+        "scenario_key": "refrigerator_defrost_22e",
+        "category": "Hardware Malfunction",
+        "name": "Marcus Vance",
+        "patience": "Low",
+        "tech_literacy": "Average",
+        "product": "Samsung Family Hub 4-Door Smart Refrigerator",
+        "issue": "My refrigerator has error code 22E on the display and the upper fan is making a grinding noise. Groceries are getting warm. I need a technician or a replacement right away.",
+        "order_id": "ORD-1002",
+        "opening": "Hi, my smart refrigerator is flashing error code 22E and making a loud grinding sound! My food is spoiling. Can you help me fix this or send a technician immediately?",
+        "expected_rating": 3,
+        "rating_feedback": "Technician booked for tomorrow, but agent made me jump through diagnostic hoops and refused emergency same-day dispatch while food spoiled.",
+    },
+    {
+        "scenario_key": "tv_earc_dropout",
+        "category": "Technical Setup & Compatibility",
+        "name": "Elena Rostova",
+        "patience": "High",
+        "tech_literacy": "Tech-savvy",
+        "product": "LG 65-inch C4 Series OLED evo 4K TV",
+        "issue": "Audio dropouts occur every 20 seconds over HDMI Port 2 eARC to my AV receiver, and 144Hz VRR causes black screens with my gaming PC. I need technical resolution or RMA.",
+        "order_id": "ORD-1001",
+        "opening": "Hello! My new LG C4 OLED has audio dropouts every 20 seconds through HDMI 2 eARC to my receiver, and 144Hz VRR causes intermittent black screens. Is this a defective board?",
+        "expected_rating": 5,
+        "rating_feedback": "Specialist knew the exact menu settings and EDID FreeSync quirks to fix eARC audio dropouts and 144Hz G-Sync. Thorough, highly competent technical support.",
+    },
+    {
+        "scenario_key": "washer_restocking_fee_dispute",
+        "category": "Return & Refund Dispute",
+        "name": "Sarah Jenkins",
+        "patience": "Moderate",
+        "tech_literacy": "Average",
+        "product": "LG Smart Front Load Washer",
+        "issue": "Washer did not fit through laundry doorway. Return email states I will be charged a 15% open-box restocking fee and $100 return freight deduction. I demand a 100% full refund.",
+        "order_id": "ORD-1004",
+        "opening": "I just received my return authorization for the washing machine that didn't fit our doorway, and your email says you are deducting a $150 restocking fee and $100 freight fee! I demand a full refund.",
+        "expected_rating": 3,
+        "rating_feedback": "Agent tried to hit me with a $250 restocking and freight fee. Had to threaten a chargeback before they agreed to waive it on an exchange.",
+    },
+]
+
+
+def _static_fallback_persona() -> Dict[str, Any]:
+    """Pure in-memory fallback persona (never imports agent modules or touches any database)."""
+    base = random.choice(_FALLBACK_PERSONA_CATALOG)
+    return {
+        "customer_id": random.randint(100000, 999999),
+        "customer_name": base["name"],
+        "category": base.get("category", "General Inquiry"),
+        "scenario_key": base.get("scenario_key", "default"),
+        "patience": base["patience"],
+        "tech_literacy": base["tech_literacy"],
+        "product": base["product"],
+        "issue": base["issue"],
+        "order_id": base["order_id"],
+        "opening": base["opening"],
+        "expected_rating": base.get("expected_rating", 4),
+        "rating_feedback": base.get("rating_feedback", "Completed support session."),
+        "created_at": time.time(),
+        "turns_count": 0,
+    }
+
+
+def _local_generate_customer_persona() -> Dict[str, Any]:
+    """Local-dev fallback for customer persona generation; never imports customer_agent when CUSTOMER_AGENT_ID is set."""
+    if not CUSTOMER_AGENT_ID:
+        try:
+            from customer_agent.agent import generate_customer_persona as _gen_persona
+            return _gen_persona()
+        except Exception as e:
+            logger.warning(f"Local customer_agent persona fallback: {e}")
+    return _static_fallback_persona()
+
+
+def _local_generate_customer_turn(
+    history: List[Dict[str, str]],
+    persona: Dict[str, Any],
+    last_service_message: str,
+) -> str:
+    """Local-dev fallback for customer turns; never imports customer_agent when CUSTOMER_AGENT_ID is set."""
+    if not CUSTOMER_AGENT_ID:
+        try:
+            from customer_agent.agent import generate_customer_turn as _gen_turn
+            return _gen_turn(history, persona, last_service_message)
+        except Exception as e:
+            logger.warning(f"Local customer_agent turn fallback: {e}")
+    patience = persona.get("patience", "Moderate")
+    product = persona.get("product", "item")
+    if patience == "Low":
+        return f"I need this resolved today. I cannot keep waiting or troubleshooting my {product} indefinitely."
+    return f"Thank you for the update on my {product}. Please confirm the next steps and reference number."
+
+
+def _local_evaluate_customer_experience(
+    persona: Dict[str, Any],
+    history: List[Dict[str, str]],
+) -> Tuple[int, str]:
+    """Local-dev fallback for customer rating evaluation; never imports customer_agent when CUSTOMER_AGENT_ID is set."""
+    if not CUSTOMER_AGENT_ID:
+        try:
+            from customer_agent.agent import evaluate_customer_experience as _eval_exp
+            return _eval_exp(persona, history)
+        except Exception as e:
+            logger.info(f"Local customer_agent evaluation fallback: {e}")
+    return int(persona.get("expected_rating", 3)), str(
+        persona.get("rating_feedback", "Completed support session.")
     )
-except Exception as e:
-    logger.warning(f"Using built-in customer agent fallback: {e}")
-    PERSONA_CATALOG = [
-        # --- Category 1: Malfunctions & Complex Technical Issues ---
-        {
-            "scenario_key": "refrigerator_defrost_22e",
-            "category": "Hardware Malfunction",
-            "name": "Marcus Vance",
-            "patience": "Low",
-            "tech_literacy": "Average",
-            "product": "Samsung Family Hub 4-Door Smart Refrigerator",
-            "issue": "My refrigerator has error code 22E on the display and the upper fan is making a grinding noise. Groceries are getting warm. I need a technician or a replacement right away.",
-            "order_id": "ORD-1002",
-            "opening": "Hi, my smart refrigerator is flashing error code 22E and making a loud grinding sound! My food is spoiling. Can you help me fix this or send a technician immediately?",
-            "expected_rating": 3,
-            "rating_feedback": "Technician booked for tomorrow, but agent made me jump through diagnostic hoops and refused emergency same-day dispatch while food spoiled.",
-        },
-        {
-            "scenario_key": "laptop_dock_flicker",
-            "category": "Hardware Malfunction",
-            "name": "Liam O'Connor",
-            "patience": "Moderate",
-            "tech_literacy": "Average",
-            "product": "ApexBook Pro 16 Laptop",
-            "issue": "My laptop external monitor is flickering and blacking out when connected via Thunderbolt dock under load. I want an immediate advance replacement laptop.",
-            "order_id": "ORD-1010",
-            "opening": "Hello, my ApexBook Pro 16 laptop display keeps flickering and going completely black when plugged into my Thunderbolt dock. Can you process an immediate advance exchange?",
-            "expected_rating": 3,
-            "rating_feedback": "Resolved the dock flicker after extensive troubleshooting steps, but agent was reluctant to authorize a replacement and advance exchange policy is overly rigid.",
-        },
-        {
-            "scenario_key": "washer_violent_vibration",
-            "category": "Hardware Malfunction",
-            "name": "Priya Patel",
-            "patience": "Low",
-            "tech_literacy": "Non-technical",
-            "product": "LG Smart Front Load Washer with AI DD",
-            "issue": "Brand new washer violently shakes and bangs loudly across the floor during spin cycle, then stops with LE motor overload error. I want a full refund or immediate pickup.",
-            "order_id": "ORD-1009",
-            "opening": "This brand new washer is violently shaking across our floor with a loud banging noise, then flashes an LE error! The unit is defective. I want it picked up and refunded immediately.",
-            "expected_rating": 4,
-            "rating_feedback": "Support correctly diagnosed shipping bolts left in by the freight crew, though I was stressed having to inspect the mechanical rear of the washer myself.",
-        },
-        {
-            "scenario_key": "tv_earc_dropout",
-            "category": "Technical Setup & Compatibility",
-            "name": "Elena Rostova",
-            "patience": "High",
-            "tech_literacy": "Tech-savvy",
-            "product": "LG 65-inch C4 Series OLED evo 4K TV",
-            "issue": "Audio dropouts occur every 20 seconds over HDMI Port 2 eARC to my AV receiver, and 144Hz VRR causes black screens with my gaming PC. I need technical resolution or RMA.",
-            "order_id": "ORD-1001",
-            "opening": "Hello! My new LG C4 OLED has audio dropouts every 20 seconds through HDMI 2 eARC to my receiver, and 144Hz VRR causes intermittent black screens. Is this a defective board?",
-            "expected_rating": 5,
-            "rating_feedback": "Specialist knew the exact menu settings and EDID FreeSync quirks to fix eARC audio dropouts and 144Hz G-Sync. Thorough, highly competent technical support.",
-        },
 
-        # --- Category 2: Order & Delivery Issues ---
-        {
-            "scenario_key": "missing_tv_marked_delivered",
-            "category": "Delivery & Logistics",
-            "name": "Carlos Mendez",
-            "patience": "Low",
-            "tech_literacy": "Average",
-            "product": "Sony 75-inch BRAVIA XR A95L QD-OLED TV",
-            "issue": "Carrier tracking states '$3,300 TV Delivered to Porch/Lobby', but nothing was delivered and my security camera shows no courier truck. I need an immediate replacement or full refund.",
-            "order_id": "ORD-1005",
-            "opening": "FedEx freight tracking says my $3,300 75-inch Sony OLED TV was delivered to my porch today, but I was home all day and nothing arrived! I need an immediate replacement or charge reversal.",
-            "expected_rating": 2,
-            "rating_feedback": "Terrible carrier communication. Agent initially refused to do anything except tell me to wait 48 hours, only investigating after I strongly pushed.",
-        },
-        {
-            "scenario_key": "espresso_delivery_exception",
-            "category": "Delivery & Logistics",
-            "name": "David Chen",
-            "patience": "Moderate",
-            "tech_literacy": "Non-technical",
-            "product": "Breville the Barista Touch Impress Espresso Machine",
-            "issue": "Ordered 3 weeks ago under order ORD-1003. Tracking shows 'Delivery Exception: Incomplete Address'. I want an immediate refund or priority overnight redelivery.",
-            "order_id": "ORD-1003",
-            "opening": "Hi, I placed order ORD-1003 for a Breville espresso machine three weeks ago and it hasn't arrived. Tracking shows an address exception. Can you refund me or reship immediately?",
-            "expected_rating": 2,
-            "rating_feedback": "Item was held for weeks due to address issue. Agent wouldn't refund until item returned, forced me to pick it up at the postal annex myself.",
-        },
-        {
-            "scenario_key": "damaged_freight_refrigerator",
-            "category": "Delivery & Logistics",
-            "name": "Danielle Brooks",
-            "patience": "Moderate",
-            "tech_literacy": "Average",
-            "product": "Samsung Family Hub 4-Door Smart Refrigerator",
-            "issue": "Freight delivery arrived with a crushed carton and deep dent in the stainless steel door panel. I want the carrier to take it back immediately and send a pristine unit.",
-            "order_id": "ORD-1006",
-            "opening": "My refrigerator was just delivered by freight with a punctured box and a deep cosmetic dent across the front stainless door! I want an immediate replacement without delays.",
-            "expected_rating": 4,
-            "rating_feedback": "Agent pushed back on immediate replacement, but proposed a practical door panel swap so I didn't lose my fridge for days.",
-        },
 
-        # --- Category 3: Payment, Refund, & Return Policy Disputes ---
-        {
-            "scenario_key": "washer_restocking_fee_dispute",
-            "category": "Return & Refund Dispute",
-            "name": "Sarah Jenkins",
-            "patience": "Moderate",
-            "tech_literacy": "Average",
-            "product": "LG Smart Front Load Washer",
-            "issue": "Washer did not fit through laundry doorway. Return email states I will be charged a 15% open-box restocking fee and $100 return freight deduction. I demand a 100% full refund.",
-            "order_id": "ORD-1004",
-            "opening": "I just received my return authorization for the washing machine that didn't fit our doorway, and your email says you are deducting a $150 restocking fee and $100 freight fee! I demand a full refund.",
-            "expected_rating": 3,
-            "rating_feedback": "Agent tried to hit me with a $250 restocking and freight fee. Had to threaten a chargeback before they agreed to waive it on an exchange.",
-        },
-        {
-            "scenario_key": "double_charge_authorization_hold",
-            "category": "Payment & Billing",
-            "name": "Michael Chang",
-            "patience": "Low",
-            "tech_literacy": "Tech-savvy",
-            "product": "LG 65-inch C4 Series OLED evo 4K TV",
-            "issue": "I was double charged $1,799.99 on my Visa card for order ORD-1007. It's maxing out my credit limit. I need the duplicate charge cancelled immediately.",
-            "order_id": "ORD-1007",
-            "opening": "My credit card statement shows two separate $1,799.99 charges for order ORD-1007! It is maxing out my card limit. Reverse the duplicate charge immediately.",
-            "expected_rating": 2,
-            "rating_feedback": "Double authorization locked up my credit line. Support explained banking details, but couldn't reverse it immediately and made me contact my bank.",
-        },
-        {
-            "scenario_key": "delayed_refund_warehouse_quarantine",
-            "category": "Payment & Billing",
-            "name": "Rachel Green",
-            "patience": "Low",
-            "tech_literacy": "Non-technical",
-            "product": "Breville the Barista Touch Impress Espresso Machine",
-            "issue": "UPS tracking shows my returned espresso machine was received at your warehouse 15 days ago, but no refund has posted, and a $150 promo code was omitted. I need my refund now.",
-            "order_id": "ORD-1008",
-            "opening": "Your warehouse signed for my espresso machine return over two weeks ago, but I still haven't received my $1,499 refund! Where is my money?",
-            "expected_rating": 2,
-            "rating_feedback": "Warehouse sat on my return for 15 days in quarantine without telling me. Agent finally pushed it through, but the delay was terrible.",
-        },
-    ]
-
-    def generate_customer_persona() -> Dict[str, Any]:
-        base = random.choice(PERSONA_CATALOG)
-        return {
-            "customer_id": random.randint(100000, 999999),
-            "customer_name": base["name"],
-            "category": base.get("category", "General Inquiry"),
-            "scenario_key": base.get("scenario_key", "default"),
-            "patience": base["patience"],
-            "tech_literacy": base["tech_literacy"],
-            "product": base["product"],
-            "issue": base["issue"],
-            "order_id": base["order_id"],
-            "opening": base["opening"],
-            "expected_rating": base.get("expected_rating", 4),
-            "rating_feedback": base.get("rating_feedback", "Completed support session."),
-            "created_at": time.time(),
-            "turns_count": 0,
-        }
-
-    def _procedural_fallback_persona(category_hint: str = "") -> Dict[str, Any]:
-        return generate_customer_persona()
-
-    def write_customer_rating_to_bigquery(
-        customer_id: int,
-        customer_name: str,
-        rating: int,
-        description: str,
-        timestamp: Optional[str] = None,
-        project_id: str = PROJECT_ID,
-    ) -> bool:
-        ts = timestamp or datetime.now(timezone.utc).isoformat()
-        logger.info(
-            f"[Fallback] Recorded rating ({rating}/5) for {customer_name} at {ts} "
-            f"(BigQuery demo.customer_ratings): {description}"
+def _local_write_customer_rating(
+    customer_id: int,
+    customer_name: str,
+    rating: int,
+    description: str,
+    timestamp: Optional[str] = None,
+    project_id: str = PROJECT_ID,
+) -> bool:
+    """Local-dev fallback for persisting customer ratings; strictly disabled when CUSTOMER_AGENT_ID is set."""
+    if CUSTOMER_AGENT_ID:
+        return False
+    from customer_agent.agent import write_customer_rating_to_bigquery as _write_rating
+    return bool(
+        _write_rating(
+            customer_id=customer_id,
+            customer_name=customer_name,
+            rating=rating,
+            description=description,
+            timestamp=timestamp,
+            project_id=project_id,
         )
-        return True
-
-    def generate_customer_turn(
-        history: List[Dict[str, str]],
-        persona: Dict[str, Any],
-        last_service_message: str,
-    ) -> str:
-        patience = persona.get("patience", "Moderate")
-        product = persona.get("product", "item")
-        if patience == "Low":
-            return f"I need this resolved today. I cannot keep waiting or troubleshooting my {product} indefinitely."
-        return f"Thank you for the update on my {product}. Please confirm the next steps and reference number."
-
-    def evaluate_customer_experience(
-        persona: Dict[str, Any],
-        history: List[Dict[str, str]],
-    ) -> Tuple[int, str]:
-        return int(persona.get("expected_rating", 3)), str(persona.get("rating_feedback", "Completed support session."))
-
-try:
-    from customer_service_agent.agent import (
-        app as customer_service_app,
-        check_order_status,
-        fetch_okf_dynamic_context,
-        get_instructions,
-        initiate_return,
-        invalidate_okf_cache,
-        lookup_billing_and_refund_status,
-        lookup_warranty_policy,
-        register_customer_order,
-        search_product_catalog,
-        telemetry_plugin as customer_service_telemetry_plugin,
     )
-except Exception as e:
-    logger.warning(f"Using built-in customer service fallback: {e}")
-    customer_service_app = None
-    customer_service_telemetry_plugin = None
 
-    def get_instructions() -> str:
-        okf = fetch_okf_dynamic_context()
-        base = (
-            "You are the Lead Customer Support AI Specialist for ApexHome & Electro. "
-            "Help customers with electronics and home appliances professionally and concisely."
-        )
-        if okf:
-            return (
-                f"{base}\n\n---\n"
-                "## ACTIVE DYNAMIC OPEN KNOWLEDGE FORMAT (OKF) DIRECTIVES\n"
-                "The following operational rules were analyzed and committed by the Auditor Agent. "
-                "They carry HIGHEST PRIORITY and supersede conflicting baseline policies:\n\n"
-                f"{okf}"
-            )
-        return base
 
-    def register_customer_order(order_data: Dict[str, Any]) -> None:
-        pass
+def _get_local_customer_service_module() -> Optional[Any]:
+    """Lazy-imports customer_service_agent.agent strictly for local dev when CUSTOMER_SERVICE_AGENT_ID is unset."""
+    if CUSTOMER_SERVICE_AGENT_ID:
+        return None
+    try:
+        import customer_service_agent.agent as cs_agent
+        return cs_agent
+    except Exception as e:
+        logger.warning(f"Local customer_service_agent import unavailable: {e}")
+        return None
 
-    def fetch_okf_dynamic_context() -> str:
-        return ""
 
-    def invalidate_okf_cache(refresh_immediately: bool = True) -> str:
-        return ""
+def _get_local_auditor_module() -> Optional[Any]:
+    """Lazy-imports auditor_agent.agent strictly for local dev when AUDITOR_AGENT_ID is unset."""
+    if AUDITOR_AGENT_ID:
+        return None
+    try:
+        import auditor_agent.agent as aud_agent
+        return aud_agent
+    except Exception as e:
+        logger.warning(f"Local auditor_agent import unavailable: {e}")
+        return None
 
-    def check_order_status(order_id: str) -> str:
-        return f"Order {order_id}: Status: In Transit via FedEx. Expected delivery in 1-2 business days."
-
-    def lookup_warranty_policy(product_name: str) -> str:
-        return "ApexHome warranty policy: 1-year manufacturer warranty covering parts and on-site certified labor. Diagnostics required prior to RMA."
-
-    def initiate_return(order_id: str, reason: str = "") -> str:
-        return f"Return Policy Assessment: RMA-{abs(hash(order_id)) % 1000000}. Opened non-defective items subject to 15% restocking fee."
-
-    def search_product_catalog(query: str) -> str:
-        return "Product catalog match: ApexHome certified electronics with eARC, 144Hz VRR, and smart diagnostics."
-
-    def lookup_billing_and_refund_status(order_id: str) -> str:
-        return f"Billing Record for {order_id}: Settled charge confirmed. Standard refund inspection SLA is 5-7 business days."
-
-try:
-    from auditor_agent.agent import (
-        run_audit_pipeline,
-        get_latest_auditor_queries,
-        get_default_audit_queries,
-        query_customer_analysis_static_bq,
-        process_customer_analysis_query,
-    )
-except Exception as e:
-    logger.warning(f"Using built-in auditor fallback: {e}")
-
-    def get_default_audit_queries(project_id: str = PROJECT_ID) -> List[Dict[str, Any]]:
-        return [
-            {
-                "id": "stage_1_feedback",
-                "stage": "Stage 1: Customer Feedback Analysis",
-                "stage_key": "feedback",
-                "title": "Customer Feedback Friction & Policy AI Pushdown",
-                "description": "Filters customer ratings for friction with AI.IF and synthesizes operational issues and candidate policies with AI.GENERATE in BigQuery.",
-                "sql": f"""WITH FilteredFeedback AS (
-  SELECT
-    customer_name,
-    rating,
-    description,
-    timestamp
-  FROM `{project_id}.demo.customer_ratings`
-  WHERE rating <= 3
-     OR AI.IF(
-       CONCAT("Does this review express negative friction, customer complaint, policy dispute, or product defect? ", description),
-       connection_id => "us.gemini"
-     )
-),
-FeedbackStats AS (
-  SELECT
-    ROUND(AVG(rating), 2) AS avg_rating,
-    COUNTIF(rating <= 3) AS low_ratings_count,
-    COUNT(*) AS total_ratings,
-    COALESCE(
-      STRING_AGG(
-        CONCAT("Customer ", customer_name, " (Rating: ", CAST(rating AS STRING), "/5): ", description),
-        "\\n" ORDER BY rating ASC, timestamp DESC
-        LIMIT 8
-      ),
-      "No friction or customer complaints found in feedback records."
-    ) AS feedback_summary
-  FROM FilteredFeedback
-),
-GeneratedAnalysis AS (
-  SELECT
-    f.avg_rating,
-    f.low_ratings_count,
-    f.total_ratings,
-    f.feedback_summary,
-    AI.GENERATE(
-      CONCAT(
-        "You are the Lead Quality Auditor. Analyze the following explicit customer complaints and low-rated reviews from customer_ratings:\\n\\n",
-        f.feedback_summary, "\\n\\n",
-        "Produce BOTH required JSON arrays (both arrays MUST be non-empty whenever customer complaints are present):\\n",
-        "1. 'issues': 3-5 specific operational problems, policy disputes, or customer friction points reported in these reviews.\\n",
-        "2. 'candidate_policies': 3-5 concrete, actionable operational policy rules for the customer service agent directly addressing each customer complaint."
-      ),
-      connection_id => "us.gemini",
-      endpoint => "gemini-3.8-flash",
-      output_schema => "issues ARRAY<STRING>, candidate_policies ARRAY<STRING>"
-    ) AS res
-  FROM FeedbackStats f
-)
-SELECT
-  COALESCE(avg_rating, 5.0) AS avg_rating,
-  COALESCE(low_ratings_count, 0) AS low_ratings_count,
-  COALESCE(total_ratings, 0) AS total_ratings,
-  feedback_summary,
-  res.issues AS issues,
-  res.candidate_policies AS candidate_policies,
-  res.status AS ai_status
-FROM GeneratedAnalysis""".strip(),
-                "status": "SUCCESS",
-                "duration_ms": 1150,
-                "tables_referenced": [f"{project_id}.demo.customer_ratings"],
-                "ai_functions": ["AI.IF", "AI.GENERATE"],
-            },
-            {
-                "id": "stage_2a_errors_scan",
-                "stage": "Stage 2a: Technical Runtime Errors",
-                "stage_key": "errors",
-                "title": "Agent Runtime Error Scan Across Error Views",
-                "description": "Scans agent execution error views (v_tool_error, v_llm_error, v_agent_error) to detect failures and gather sample traces.",
-                "sql": f"""WITH RawErrors AS (
-  SELECT
-    'TOOL_ERROR' AS error_source,
-    tool_name AS component,
-    error_message,
-    total_ms AS latency_ms
-  FROM `{project_id}.agent_telemetry.v_tool_error`
-  UNION ALL
-  SELECT
-    'LLM_ERROR' AS error_source,
-    'llm' AS component,
-    error_message,
-    total_ms AS latency_ms
-  FROM `{project_id}.agent_telemetry.v_llm_error`
-  UNION ALL
-  SELECT
-    'AGENT_ERROR' AS error_source,
-    'agent' AS component,
-    COALESCE(error_message, SUBSTR(error_traceback, 1, 100)) AS error_message,
-    total_ms AS latency_ms
-  FROM `{project_id}.agent_telemetry.v_agent_error`
-)
-SELECT
-  COUNT(*) AS total_errors,
-  STRING_AGG(CONCAT(error_source, ' [', component, ']: ', SUBSTR(error_message, 1, 150)), '\\n' LIMIT 15) AS error_samples
-FROM RawErrors""".strip(),
-                "status": "SUCCESS",
-                "duration_ms": 420,
-                "tables_referenced": [
-                    f"{project_id}.agent_telemetry.v_tool_error",
-                    f"{project_id}.agent_telemetry.v_llm_error",
-                    f"{project_id}.agent_telemetry.v_agent_error",
-                ],
-                "ai_functions": [],
-            },
-            {
-                "id": "stage_2b_dialogue_quality",
-                "stage": "Stage 2b: Dialogue Quality Critique",
-                "stage_key": "dialogue",
-                "title": "Multi-Turn Dialogue Quality Critique & Policy Synthesis",
-                "description": "Reconstructs user-agent sessions, flags stonewalling or repeated friction via AI.IF, and synthesizes corrective policies via AI.GENERATE.",
-                "sql": f"""WITH Turns AS (
-  SELECT
-    session_id,
-    timestamp,
-    'USER' AS role,
-    JSON_VALUE(content, '$.text_summary') AS text
-  FROM `{project_id}.agent_telemetry.agent_events`
-  WHERE event_type = 'USER_MESSAGE_RECEIVED'
-  UNION ALL
-  SELECT
-    session_id,
-    timestamp,
-    'AGENT' AS role,
-    REGEXP_REPLACE(response_text, r"^text:\\s*'(.*)'$", r"\\1") AS text
-  FROM `{project_id}.agent_telemetry.v_agent_response`
-),
-SessionTranscripts AS (
-  SELECT
-    session_id,
-    STRING_AGG(CONCAT(role, ': ', SUBSTR(text, 1, 200)), '\\n' ORDER BY timestamp ASC) AS conversation_transcript
-  FROM Turns
-  WHERE text IS NOT NULL
-  GROUP BY session_id
-  HAVING COUNT(*) >= 2
-),
-ProblematicTranscripts AS (
-  SELECT
-    session_id,
-    conversation_transcript
-  FROM SessionTranscripts
-  WHERE AI.IF(
-    CONCAT("Does this dialogue contain agent stonewalling, sub-optimal answers, repeated questions, customer complaints, or friction? ", SUBSTR(conversation_transcript, 1, 500)),
-    connection_id => "us.gemini"
-  )
-),
-SampleCorpus AS (
-  SELECT COALESCE(
-    (SELECT STRING_AGG(conversation_transcript, '\\n---\\n' LIMIT 6) FROM ProblematicTranscripts),
-    (SELECT STRING_AGG(conversation_transcript, '\\n---\\n' LIMIT 6) FROM SessionTranscripts),
-    "No multi-turn dialogue interactions found in telemetry."
-  ) AS dialogue_samples
-)
-SELECT
-  res.suboptimal_issues,
-  res.quality_policies
-FROM SampleCorpus s,
-UNNEST([AI.GENERATE(
-  CONCAT(
-    "You are the Lead Quality Auditor. Audit the following real customer service agent multi-turn interaction transcripts from telemetry:\\n\\n",
-    COALESCE(s.dialogue_samples, "No dialogue interactions found."), "\\n\\n",
-    "Produce:\\n",
-    "1. 'suboptimal_issues': 3-5 specific sub-optimal agent behaviors, policy stonewalling, missed customer needs, repetitive responses, or unhelpful diagnostic hurdles.\\n",
-    "2. 'quality_policies': 3-5 actionable corrective operational policy rules for the customer service agent to prevent these issues."
-  ),
-  connection_id => "us.gemini",
-  endpoint => "gemini-3.8-flash",
-  output_schema => "suboptimal_issues ARRAY<STRING>, quality_policies ARRAY<STRING>"
-)]) AS res""".strip(),
-                "status": "SUCCESS",
-                "duration_ms": 1380,
-                "tables_referenced": [
-                    f"{project_id}.agent_telemetry.agent_events",
-                    f"{project_id}.agent_telemetry.v_agent_response",
-                ],
-                "ai_functions": ["AI.IF", "AI.GENERATE"],
-            },
-            {
-                "id": "stage_2c_token_efficiency",
-                "stage": "Stage 2c: Token & Latency Optimization",
-                "stage_key": "token",
-                "title": "Token Overhead & Latency Percentile Analysis",
-                "description": "Aggregates prompt tokens, completion tokens, and P95 latency percentiles to generate token reduction directives via AI.GENERATE.",
-                "sql": f"""WITH TelemetrySummary AS (
-  SELECT
-    COUNT(*) AS total_calls,
-    ROUND(AVG(usage_prompt_tokens), 1) AS avg_prompt_tokens,
-    ROUND(AVG(usage_completion_tokens), 1) AS avg_completion_tokens,
-    ROUND(AVG(total_ms), 1) AS avg_latency_ms,
-    APPROX_QUANTILES(total_ms, 100)[OFFSET(95)] AS p95_latency_ms,
-    STRING_AGG(SUBSTR(TO_JSON_STRING(response), 1, 150), "\\n" LIMIT 5) AS sample_responses
-  FROM `{project_id}.agent_telemetry.v_llm_response`
-),
-GeneratedTokenOpt AS (
-  SELECT
-    t.total_calls,
-    t.avg_prompt_tokens,
-    t.avg_completion_tokens,
-    t.avg_latency_ms,
-    t.p95_latency_ms,
-    AI.GENERATE(
-      CONCAT(
-        "You are the Lead Quality Auditor. Analyze the following customer service LLM agent execution telemetry metrics:\\n",
-        "- Total calls: ", CAST(t.total_calls AS STRING), "\\n",
-        "- Avg prompt tokens: ", CAST(t.avg_prompt_tokens AS STRING), "\\n",
-        "- Avg completion tokens: ", CAST(t.avg_completion_tokens AS STRING), "\\n",
-        "- Avg latency: ", CAST(t.avg_latency_ms AS STRING), "ms\\n",
-        "- P95 latency: ", CAST(t.p95_latency_ms AS STRING), "ms\\n",
-        "Sample model completions:\\n", COALESCE(t.sample_responses, "None"), "\\n\\n",
-        "Produce ALL THREE required JSON fields (both arrays MUST be non-empty):\\n",
-        "1. 'token_recommendations': 2-4 actionable prompt compression and latency reduction recommendations.\\n",
-        "2. 'token_directives': 2-4 direct, concrete operational token-efficiency directives for the agent system prompt.\\n",
-        "3. 'estimated_savings_percent': estimated percentage token savings (e.g., '35%')."
-      ),
-      connection_id => "us.gemini",
-      endpoint => "gemini-3.8-flash",
-      output_schema => "token_recommendations ARRAY<STRING>, token_directives ARRAY<STRING>, estimated_savings_percent STRING"
-    ) AS res
-  FROM TelemetrySummary t
-)
-SELECT
-  total_calls,
-  avg_prompt_tokens,
-  avg_completion_tokens,
-  avg_latency_ms,
-  p95_latency_ms,
-  res.token_recommendations AS token_recommendations,
-  res.token_directives AS token_directives,
-  res.estimated_savings_percent AS estimated_savings_percent,
-  res.status AS ai_status
-FROM GeneratedTokenOpt""".strip(),
-                "status": "SUCCESS",
-                "duration_ms": 1210,
-                "tables_referenced": [f"{project_id}.agent_telemetry.v_llm_response"],
-                "ai_functions": ["AI.GENERATE"],
-            },
-        ]
-
-    def get_latest_auditor_queries() -> List[Dict[str, Any]]:
-        return get_default_audit_queries(PROJECT_ID)
-
-    def run_audit_pipeline() -> Dict[str, Any]:
-        return {
-            "status": "COMPLETED",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "detected_issues": [
-                "Identified verbose pleasantries across multi-turn refrigerator defrost troubleshooting.",
-                "Detected token overhead in order status and return shipping confirmations.",
-            ],
-            "average_rating": 4.2,
-            "token_recommendations": [
-                "Omit pleasantry preambles after turn 1 (-25% output tokens).",
-                "Format hardware troubleshooting as concise 2-step checklists (-30% output tokens).",
-            ],
-            "estimated_token_savings": "28%",
-            "okf_rule_block": "---\ntype: Operational Rule\ntitle: Electronics Support Token Directives\nstatus: stable\n---\n- [Based on: Agent Metrics] Direct answers only\n- [Based on: Agent Metrics] Under 45 words per diagnosis",
-            "github_commit_status": "Committed to dynamic_context.md on branch 'new_version' (gshilo/experthub_context)",
-            "github_commit_success": True,
-            "target_branch": "new_version",
-            "workflow_state": "AWAITING_HUMAN_REVIEW_ON_NEW_VERSION",
-            "queries": get_default_audit_queries(PROJECT_ID),
-        }
-
-    def query_customer_analysis_static_bq(project_id: str = PROJECT_ID) -> Dict[str, Any]:
-        return {
-            "status": "SUCCESS",
-            "kpis": {
-                "overall_csat": 3.9,
-                "sentiment_positivity_pct": 74.0,
-                "total_feedback_count": 23,
-                "total_returns": 9,
-                "highest_defect_category": "Home Appliances (Defrost 22E & Washer UE)",
-            },
-            "sentiment": {
-                "positive": 16,
-                "neutral": 3,
-                "negative": 4,
-                "positive_pct": 69.6,
-                "neutral_pct": 13.0,
-                "negative_pct": 17.4,
-            },
-            "satisfaction": {
-                "avg_rating": 3.9,
-                "stars_distribution": {"1_star": 0, "2_star": 4, "3_star": 3, "4_star": 8, "5_star": 8},
-                "key_praises": ["Fast warranty repair booking", "Expert eARC and FreeSync triage"],
-                "key_complaints": ["Rigid return fee gatekeeping", "Phantom repair technician delays"],
-            },
-            "product_ratings": [],
-            "executed_query": {
-                "title": "Static Customer Satisfaction, Sentiment & Defect Analysis",
-                "sql": "SELECT COUNT(*) FROM demo.customer_ratings",
-                "ai_functions": ["AI.GENERATE"],
-                "duration_ms": 780,
-                "status": "SUCCESS",
-            },
-        }
-
-    def process_customer_analysis_query(
-        question: str,
-        project_id: str = PROJECT_ID,
-        conversation_history: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        is_conv = any(w in question.lower() for w in ["suggest", "recommend", "how", "why", "improve", "advice"])
-        return {
-            "status": "SUCCESS",
-            "response_type": "conversational_verbal" if is_conv else "chart_and_sql",
-            "intent": "conversational_verbal" if is_conv else "chart_and_sql",
-            "question": question,
-            "verbal_response": f"Auditor analysis grounded in telemetry & ratings for: {question}",
-            "answer_summary": f"Analyzed customer satisfaction and defect telemetry for: {question}",
-            "a2ui_payload": [],
-            "query_record": {
-                "title": "Dynamic Query Pushdown",
-                "sql": "SELECT * FROM demo.customer_ratings",
-                "status": "SUCCESS",
-                "duration_ms": 650,
-                "ai_functions": ["AI.GENERATE"],
-                "row_count": 5,
-            },
-            "suggestions": [
-                "What is the percentage of positive customer interactions over time",
-                "What do you suggest us to do in order to improve customer experience ?",
-            ],
-        }
 
 # In-memory storage for latest auditor run report and queries
 LATEST_AUDIT_REPORT: Optional[Dict[str, Any]] = None
@@ -703,7 +257,6 @@ ANALYTICS_CHARTS_CACHE: Optional[Dict[str, Any]] = None
 
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from google.cloud import bigquery
 
 # In-memory storage for active simulation sessions: {session_id: SessionState}
 SESSIONS: Dict[str, "SimulationSession"] = {}
@@ -793,10 +346,14 @@ def _extract_agent_engine_events(events: Any) -> Tuple[str, List[str], List[Dict
 def _ensure_adk_runtime() -> Tuple[Optional[asyncio.AbstractEventLoop], Optional[Any]]:
     """Initializes and returns a persistent background asyncio event loop and shared ADK InMemoryRunner (local fallback)."""
     global _ADK_LOOP, _ADK_RUNNER
+    if CUSTOMER_SERVICE_AGENT_ID:
+        return None, None
     if _ADK_LOOP is not None and _ADK_RUNNER is not None and not _ADK_LOOP.is_closed():
         return _ADK_LOOP, _ADK_RUNNER
 
-    if not customer_service_app:
+    cs_mod = _get_local_customer_service_module()
+    cs_app = getattr(cs_mod, "app", None) if cs_mod else None
+    if not cs_app:
         return None, None
 
     with _ADK_INIT_LOCK:
@@ -813,7 +370,7 @@ def _ensure_adk_runtime() -> Tuple[Optional[asyncio.AbstractEventLoop], Optional
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 _ADK_LOOP = loop
-                _ADK_RUNNER = InMemoryRunner(app=customer_service_app)
+                _ADK_RUNNER = InMemoryRunner(app=cs_app)
                 loop_ready.set()
                 loop.run_forever()
 
@@ -844,13 +401,16 @@ def _create_adk_session(user_id: str) -> Optional[str]:
             except Exception as e:
                 logger.error(f"Remote Customer Service Agent session creation failed: {e}")
                 return None
+        return None
 
     loop, runner = _ensure_adk_runtime()
-    if not loop or not runner or not customer_service_app:
+    cs_mod = _get_local_customer_service_module()
+    cs_app = getattr(cs_mod, "app", None) if cs_mod else None
+    if not loop or not runner or not cs_app:
         return None
     try:
         coro = runner.session_service.create_session(
-            app_name=customer_service_app.name, user_id=user_id
+            app_name=cs_app.name, user_id=user_id
         )
         fut = asyncio.run_coroutine_threadsafe(coro, loop)
         adk_session = fut.result(timeout=10.0)
@@ -934,7 +494,7 @@ def _initiate_customer_persona_via_agent(
             except Exception as e:
                 logger.error(f"Remote Customer Agent persona generation failed: {e}")
 
-    return generate_customer_persona()
+    return _local_generate_customer_persona()
 
 
 def _execute_customer_turn(
@@ -975,7 +535,7 @@ def _execute_customer_turn(
             except Exception as e:
                 logger.error(f"Remote Customer Agent turn failed: {e}")
 
-    return generate_customer_turn(history_snapshot, persona, service_text)
+    return _local_generate_customer_turn(history_snapshot, persona, service_text)
 
 
 def _evaluate_and_persist_customer_rating(
@@ -1074,7 +634,7 @@ def _evaluate_and_persist_customer_rating(
         )
 
     try:
-        r, fb = evaluate_customer_experience(persona, history)
+        r, fb = _local_evaluate_customer_experience(persona, history)
         if r is not None and fb:
             return int(r), str(fb), False
     except Exception as eval_err:
@@ -1139,9 +699,11 @@ def _execute_service_turn(
                                 live_text += p.text
                             if p.function_call:
                                 live_tools.append(p.function_call.name)
-                if customer_service_telemetry_plugin:
+                cs_mod = _get_local_customer_service_module()
+                cs_telemetry_plugin = getattr(cs_mod, "telemetry_plugin", None) if cs_mod else None
+                if cs_telemetry_plugin:
                     try:
-                        await customer_service_telemetry_plugin.flush()
+                        await cs_telemetry_plugin.flush()
                     except Exception:
                         pass
 
@@ -1160,20 +722,284 @@ def _register_order_for_persona(persona: Dict[str, Any]) -> None:
     if CUSTOMER_SERVICE_AGENT_ID:
         return
     try:
-        register_customer_order({
-            "order_id": persona.get("order_id"),
-            "customer_name": persona.get("customer_name"),
-            "product_name": persona.get("product"),
-            "status": "Delivered" if "Return" in persona.get("category", "") or "Hardware" in persona.get("category", "") else "In Transit",
-            "carrier": "FedEx Freight Priority" if "freight" in persona.get("product", "").lower() or "tv" in persona.get("product", "").lower() else "UPS Expedited",
-            "tracking_number": f"TRK-{abs(hash(persona.get('order_id', '1000'))) % 89999999 + 10000000}",
-            "delivery_date": "Recently Delivered" if "Hardware" in persona.get("category", "") else "Expected Tomorrow by 2:00 PM",
-            "total_amount": f"${random.randint(399, 2899)}.00",
-            "issue_category": persona.get("category"),
-            "issue_notes": persona.get("issue"),
-        })
+        cs_mod = _get_local_customer_service_module()
+        if cs_mod and hasattr(cs_mod, "register_customer_order"):
+            cs_mod.register_customer_order({
+                "order_id": persona.get("order_id"),
+                "customer_name": persona.get("customer_name"),
+                "product_name": persona.get("product"),
+                "status": "Delivered" if "Return" in persona.get("category", "") or "Hardware" in persona.get("category", "") else "In Transit",
+                "carrier": "FedEx Freight Priority" if "freight" in persona.get("product", "").lower() or "tv" in persona.get("product", "").lower() else "UPS Expedited",
+                "tracking_number": f"TRK-{abs(hash(persona.get('order_id', '1000'))) % 89999999 + 10000000}",
+                "delivery_date": "Recently Delivered" if "Hardware" in persona.get("category", "") else "Expected Tomorrow by 2:00 PM",
+                "total_amount": f"${random.randint(399, 2899)}.00",
+                "issue_category": persona.get("category"),
+                "issue_notes": persona.get("issue"),
+            })
     except Exception as reg_err:
         logger.info(f"Dynamic order registration note: {reg_err}")
+
+
+def _extract_json_from_text(text: str) -> Optional[Any]:
+    """Safely extracts a JSON object or array from model text output (stripping markdown fences if present)."""
+    if not text:
+        return None
+    cleaned = text.strip()
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start = cleaned.find(open_ch)
+        end = cleaned.rfind(close_ch)
+        if start != -1 and end != -1 and end > start:
+            try:
+                return json.loads(cleaned[start : end + 1])
+            except Exception:
+                continue
+    return None
+
+
+def _unwrap_tool_response(raw: Any) -> Any:
+    """Unwraps ADK Agent Engine function_response payloads (handling optional {'result': ...} envelope)."""
+    if isinstance(raw, dict):
+        if "result" in raw and len(raw) == 1:
+            return raw["result"]
+        if isinstance(raw.get("result"), (dict, list)) and "status" not in raw:
+            return raw["result"]
+    return raw
+
+
+def _call_auditor_agent_tool(
+    tool_name: str,
+    prompt: str,
+    user_id_prefix: str = "frontend_auditor",
+) -> Any:
+    """Invokes a deployed Auditor Agent ADK tool via Vertex AI Agent Engine and extracts its structured output."""
+    if not AUDITOR_AGENT_ID:
+        raise RuntimeError("AUDITOR_AGENT_ID is not configured.")
+
+    engine = _get_agent_engine(AUDITOR_AGENT_ID)
+    if engine is None:
+        raise RuntimeError(f"Auditor Agent Engine '{AUDITOR_AGENT_ID}' is unavailable.")
+
+    user_id = f"{user_id_prefix}_{int(time.time() * 1000)}_{random.randint(100, 999)}"
+    sess = engine.create_session(user_id=user_id)
+    session_id = sess["id"] if isinstance(sess, dict) else getattr(sess, "id", None)
+    if not session_id:
+        raise RuntimeError("Failed to create Auditor Agent Engine session.")
+
+    text, _tools, _calls, responses = _extract_agent_engine_events(
+        engine.stream_query(
+            user_id=user_id,
+            session_id=str(session_id),
+            message=prompt,
+        )
+    )
+
+    for resp in reversed(responses):
+        if resp.get("name") == tool_name:
+            unwrapped = _unwrap_tool_response(resp.get("response"))
+            if unwrapped is not None:
+                logger.info(f"[Auditor Agent Engine] Tool '{tool_name}' returned structured response.")
+                return unwrapped
+
+    parsed = _extract_json_from_text(text)
+    if parsed is not None:
+        logger.info(f"[Auditor Agent Engine] Parsed JSON fallback for tool '{tool_name}'.")
+        return parsed
+
+    raise RuntimeError(f"Auditor Agent did not return a structured result for tool '{tool_name}'.")
+
+
+def _invoke_run_audit_pipeline() -> Dict[str, Any]:
+    """Runs the Auditor Agent pipeline via Agent Engine (or local dev fallback when AUDITOR_AGENT_ID is unset)."""
+    if AUDITOR_AGENT_ID:
+        res = _call_auditor_agent_tool(
+            "run_audit_pipeline",
+            "Call your run_audit_pipeline tool immediately to execute the full audit pipeline and return the report.",
+            user_id_prefix="auditor_run",
+        )
+        if isinstance(res, dict):
+            return res
+        raise RuntimeError(f"Unexpected run_audit_pipeline response type: {type(res).__name__}")
+
+    aud_mod = _get_local_auditor_module()
+    if aud_mod and hasattr(aud_mod, "run_audit_pipeline"):
+        return aud_mod.run_audit_pipeline()
+    raise RuntimeError("Auditor Agent is unavailable (AUDITOR_AGENT_ID unset and local auditor_agent not found).")
+
+
+def _invoke_get_default_audit_queries() -> List[Dict[str, Any]]:
+    """Fetches default audit queries via Auditor Agent Engine (or local dev fallback when AUDITOR_AGENT_ID is unset)."""
+    if AUDITOR_AGENT_ID:
+        res = _call_auditor_agent_tool(
+            "get_default_audit_queries",
+            f"Call your get_default_audit_queries tool with project_id={json.dumps(PROJECT_ID)} and return the queries.",
+            user_id_prefix="auditor_queries",
+        )
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and isinstance(res.get("queries"), list):
+            return res["queries"]
+        raise RuntimeError(f"Unexpected get_default_audit_queries response type: {type(res).__name__}")
+
+    aud_mod = _get_local_auditor_module()
+    if aud_mod and hasattr(aud_mod, "get_default_audit_queries"):
+        return aud_mod.get_default_audit_queries(PROJECT_ID)
+    return []
+
+
+def _invoke_customer_analysis_dashboard() -> Dict[str, Any]:
+    """Fetches static customer analysis dashboard data via Auditor Agent Engine (or local dev fallback)."""
+    if AUDITOR_AGENT_ID:
+        res = _call_auditor_agent_tool(
+            "query_customer_analysis_static_bq",
+            f"Call your query_customer_analysis_static_bq tool with project_id={json.dumps(PROJECT_ID)} and return the dashboard data.",
+            user_id_prefix="cust_analysis_dash",
+        )
+        if isinstance(res, dict):
+            return res
+        raise RuntimeError(f"Unexpected query_customer_analysis_static_bq response type: {type(res).__name__}")
+
+    aud_mod = _get_local_auditor_module()
+    if aud_mod and hasattr(aud_mod, "query_customer_analysis_static_bq"):
+        return aud_mod.query_customer_analysis_static_bq(PROJECT_ID)
+    raise RuntimeError("Auditor Agent is unavailable for customer analysis dashboard.")
+
+
+def _invoke_customer_analysis_query(
+    question: str,
+    history: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Runs a natural-language customer analysis query via Auditor Agent Engine (or local dev fallback)."""
+    if AUDITOR_AGENT_ID:
+        prompt = (
+            "Call your process_customer_analysis_query tool with "
+            f"question={json.dumps(question)}, project_id={json.dumps(PROJECT_ID)}, "
+            f"conversation_history={json.dumps(history or [])} and return its result."
+        )
+        res = _call_auditor_agent_tool(
+            "process_customer_analysis_query",
+            prompt,
+            user_id_prefix="cust_analysis_query",
+        )
+        if isinstance(res, dict):
+            return res
+        raise RuntimeError(f"Unexpected process_customer_analysis_query response type: {type(res).__name__}")
+
+    aud_mod = _get_local_auditor_module()
+    if aud_mod and hasattr(aud_mod, "process_customer_analysis_query"):
+        return aud_mod.process_customer_analysis_query(
+            question, PROJECT_ID, conversation_history=history
+        )
+    raise RuntimeError("Auditor Agent is unavailable for customer analysis query.")
+
+
+def _invoke_analytics_summary() -> Dict[str, Any]:
+    """Fetches Tab 2 analytics summary KPIs via Auditor Agent Engine (or local dev fallback)."""
+    if AUDITOR_AGENT_ID:
+        res = _call_auditor_agent_tool(
+            "get_analytics_summary",
+            f"Call your get_analytics_summary tool with project_id={json.dumps(PROJECT_ID)} and return the summary metrics.",
+            user_id_prefix="analytics_summary",
+        )
+        if isinstance(res, dict):
+            return res
+        raise RuntimeError(f"Unexpected get_analytics_summary response type: {type(res).__name__}")
+
+    aud_mod = _get_local_auditor_module()
+    if aud_mod and hasattr(aud_mod, "get_analytics_summary"):
+        return aud_mod.get_analytics_summary(PROJECT_ID)
+    raise RuntimeError("Auditor Agent is unavailable for analytics summary.")
+
+
+def _invoke_analytics_charts() -> Dict[str, Any]:
+    """Fetches Tab 2 analytics chart datasets via Auditor Agent Engine (or local dev fallback)."""
+    if AUDITOR_AGENT_ID:
+        res = _call_auditor_agent_tool(
+            "get_analytics_charts",
+            f"Call your get_analytics_charts tool with project_id={json.dumps(PROJECT_ID)} and return the chart datasets.",
+            user_id_prefix="analytics_charts",
+        )
+        if isinstance(res, dict):
+            return res
+        raise RuntimeError(f"Unexpected get_analytics_charts response type: {type(res).__name__}")
+
+    aud_mod = _get_local_auditor_module()
+    if aud_mod and hasattr(aud_mod, "get_analytics_charts"):
+        return aud_mod.get_analytics_charts(PROJECT_ID)
+    raise RuntimeError("Auditor Agent is unavailable for analytics charts.")
+
+
+def _extract_dynamic_okf_from_instructions(instructions_text: str) -> str:
+    """Extracts the active dynamic OKF directives section from the Customer Service Agent's full instructions."""
+    if not instructions_text:
+        return ""
+    marker = "## ACTIVE DYNAMIC OPEN KNOWLEDGE FORMAT (OKF) DIRECTIVES"
+    idx = instructions_text.find(marker)
+    if idx == -1:
+        return ""
+    section = instructions_text[idx + len(marker) :]
+    # Skip the introductory sentence block if present
+    intro_sep = "\n\n"
+    sep_idx = section.find(intro_sep)
+    if sep_idx != -1:
+        section = section[sep_idx + len(intro_sep) :]
+    # Stop before the trailing style-rules banner if present
+    end_marker = "======================================================"
+    end_idx = section.find(end_marker)
+    if end_idx != -1:
+        section = section[:end_idx]
+    return section.strip()
+
+
+def _call_customer_service_instructions_via_agent() -> Tuple[str, str]:
+    """Calls the deployed Customer Service Agent's get_instructions tool via Vertex AI Agent Engine."""
+    engine = _get_agent_engine(CUSTOMER_SERVICE_AGENT_ID)
+    if engine is None:
+        raise RuntimeError(f"Customer Service Agent Engine '{CUSTOMER_SERVICE_AGENT_ID}' is unavailable.")
+
+    user_id = f"frontend_instructions_{int(time.time() * 1000)}_{random.randint(100, 999)}"
+    sess = engine.create_session(user_id=user_id)
+    session_id = sess["id"] if isinstance(sess, dict) else getattr(sess, "id", None)
+    if not session_id:
+        raise RuntimeError("Failed to create Customer Service Agent Engine session.")
+
+    prompt = (
+        "Call your get_instructions tool once and return the exact instructions text "
+        "without summarizing or modifying it."
+    )
+    text, _tools, _calls, responses = _extract_agent_engine_events(
+        engine.stream_query(
+            user_id=user_id,
+            session_id=str(session_id),
+            message=prompt,
+        )
+    )
+
+    instructions_text = ""
+    for resp in reversed(responses):
+        if resp.get("name") == "get_instructions":
+            unwrapped = _unwrap_tool_response(resp.get("response"))
+            if isinstance(unwrapped, str) and unwrapped.strip():
+                instructions_text = unwrapped
+                break
+            if isinstance(unwrapped, dict):
+                candidate = unwrapped.get("instructions") or unwrapped.get("result")
+                if isinstance(candidate, str) and candidate.strip():
+                    instructions_text = candidate
+                    break
+
+    if not instructions_text:
+        instructions_text = text
+
+    okf_content = _extract_dynamic_okf_from_instructions(instructions_text)
+    return instructions_text, okf_content
 
 
 # =====================================================================
@@ -1257,7 +1083,7 @@ def _populate_prewarm_slot(slot: PrewarmedDialogSlot) -> None:
         except Exception as e:
             logger.warning(f"[Prewarm Pool] Error populating slot {slot.slot_id}: {e}")
             if slot.persona is None:
-                slot.persona = _procedural_fallback_persona()
+                slot.persona = _static_fallback_persona()
                 _register_order_for_persona(slot.persona)
             slot.persona_ready.set()
             slot.turn2_ready.set()
@@ -1839,17 +1665,23 @@ class SimulationSession:
 
             now_iso = datetime.now(timezone.utc).isoformat()
             if not persisted_by_agent:
-                try:
-                    write_customer_rating_to_bigquery(
-                        customer_id=cust_id,
-                        customer_name=cust_name,
-                        rating=rating,
-                        description=description,
-                        timestamp=now_iso,
-                        project_id=PROJECT_ID,
+                if CUSTOMER_AGENT_ID:
+                    logger.warning(
+                        f"Customer Agent did not confirm rating persistence for {cust_name}; "
+                        "skipping direct local persistence because CUSTOMER_AGENT_ID is configured."
                     )
-                except Exception as db_err:
-                    logger.warning(f"BigQuery demo.customer_ratings persistence note: {db_err}")
+                else:
+                    try:
+                        _local_write_customer_rating(
+                            customer_id=cust_id,
+                            customer_name=cust_name,
+                            rating=rating,
+                            description=description,
+                            timestamp=now_iso,
+                            project_id=PROJECT_ID,
+                        )
+                    except Exception as db_err:
+                        logger.warning(f"Local customer rating persistence note: {db_err}")
 
             self.emit(
                 "rating",
@@ -1900,9 +1732,9 @@ class SimulationSession:
                 f"Conversation ended early by user request for {self.persona.get('product', 'product')}.",
             )
 
-        # Try live evaluation via model
+        # Try live evaluation via local fallback
         try:
-            r, fb = evaluate_customer_experience(self.persona, self.history)
+            r, fb = _local_evaluate_customer_experience(self.persona, self.history)
             if r is not None and fb:
                 return int(r), str(fb)
         except Exception as eval_err:
@@ -1975,37 +1807,24 @@ def prewarm_conversation_endpoint():
 @app.route("/api/instructions", methods=["GET"])
 @app.route("/api/customer-service/instructions", methods=["GET"])
 def get_customer_service_agent_instructions():
-    """Retrieves full system instructions including dynamic OKF context from the customer service agent."""
+    """Retrieves full system instructions including dynamic OKF context from the Customer Service Agent."""
     try:
         instructions_text = ""
-        # 1. Retrieve directly from customer_service_agent module
-        try:
-            import customer_service_agent.agent as cs_agent
-            if hasattr(cs_agent, "get_instructions"):
-                instructions_text = cs_agent.get_instructions()
-            elif hasattr(cs_agent, "dynamic_instruction_provider"):
-                instructions_text = cs_agent.dynamic_instruction_provider(None)
-        except Exception as cs_err:
-            logger.warning(f"Error accessing customer_service_agent module: {cs_err}")
-
-        # 2. Fallback to imported get_instructions function
-        if not instructions_text and "get_instructions" in globals():
-            instructions_text = get_instructions()
-
-        # Retrieve dynamic OKF context
         okf_content = ""
-        try:
-            import customer_service_agent.agent as cs_agent
-            if hasattr(cs_agent, "fetch_okf_dynamic_context"):
-                okf_content = cs_agent.fetch_okf_dynamic_context()
-        except Exception:
-            pass
 
-        if not okf_content and "fetch_okf_dynamic_context" in globals():
-            try:
-                okf_content = fetch_okf_dynamic_context()
-            except Exception:
-                pass
+        if CUSTOMER_SERVICE_AGENT_ID:
+            instructions_text, okf_content = _call_customer_service_instructions_via_agent()
+        else:
+            cs_agent = _get_local_customer_service_module()
+            if cs_agent is not None:
+                if hasattr(cs_agent, "get_instructions"):
+                    instructions_text = cs_agent.get_instructions()
+                elif hasattr(cs_agent, "dynamic_instruction_provider"):
+                    instructions_text = cs_agent.dynamic_instruction_provider(None)
+                if hasattr(cs_agent, "fetch_okf_dynamic_context"):
+                    okf_content = cs_agent.fetch_okf_dynamic_context()
+            if not okf_content and instructions_text:
+                okf_content = _extract_dynamic_okf_from_instructions(instructions_text)
 
         return jsonify({
             "status": "SUCCESS",
@@ -2147,20 +1966,23 @@ def run_auditor():
     """Executes the Auditor Agent multi-agent pipeline and refreshes OKF + pre-warmed conversation pool."""
     try:
         global LATEST_AUDIT_REPORT, LATEST_AUDITOR_QUERIES
-        report = run_audit_pipeline()
+        report = _invoke_run_audit_pipeline()
         queries = report.get("queries")
         if not queries:
-            queries = get_default_audit_queries(PROJECT_ID)
+            queries = _invoke_get_default_audit_queries()
             report["queries"] = queries
         LATEST_AUDIT_REPORT = report
         LATEST_AUDITOR_QUERIES = queries
 
-        # Refresh OKF cache and invalidate pre-warmed dialogs so next conversation uses updated rules
+        # Refresh local OKF cache (dev mode only) and invalidate pre-warmed dialogs so next conversation uses updated rules
         def _refresh_after_audit():
-            try:
-                invalidate_okf_cache(refresh_immediately=True)
-            except Exception as okf_err:
-                logger.warning(f"OKF cache refresh note after audit: {okf_err}")
+            if not CUSTOMER_SERVICE_AGENT_ID:
+                try:
+                    cs_mod = _get_local_customer_service_module()
+                    if cs_mod and hasattr(cs_mod, "invalidate_okf_cache"):
+                        cs_mod.invalidate_okf_cache(refresh_immediately=True)
+                except Exception as okf_err:
+                    logger.warning(f"OKF cache refresh note after audit: {okf_err}")
             invalidate_prewarm_pool()
 
         threading.Thread(target=_refresh_after_audit, daemon=True, name="PostAuditPrewarmRefresh").start()
@@ -2172,17 +1994,21 @@ def run_auditor():
 
 @app.route("/api/auditor/queries", methods=["GET"])
 def get_auditor_queries():
-    """Returns BigQuery queries executed during the current or most recent Auditor Agent run."""
-    has_run = bool(LATEST_AUDITOR_QUERIES)
-    queries = LATEST_AUDITOR_QUERIES if has_run else get_default_audit_queries(PROJECT_ID)
-    timestamp = LATEST_AUDIT_REPORT.get("timestamp") if LATEST_AUDIT_REPORT else None
-    return jsonify({
-        "status": "SUCCESS",
-        "has_run": has_run,
-        "timestamp": timestamp,
-        "total_queries": len(queries),
-        "queries": queries,
-    })
+    """Returns audit queries executed during the current or most recent Auditor Agent run."""
+    try:
+        has_run = bool(LATEST_AUDITOR_QUERIES)
+        queries = LATEST_AUDITOR_QUERIES if has_run else _invoke_get_default_audit_queries()
+        timestamp = LATEST_AUDIT_REPORT.get("timestamp") if LATEST_AUDIT_REPORT else None
+        return jsonify({
+            "status": "SUCCESS",
+            "has_run": has_run,
+            "timestamp": timestamp,
+            "total_queries": len(queries),
+            "queries": queries,
+        })
+    except Exception as e:
+        logger.error(f"Error retrieving auditor queries: {e}")
+        return jsonify({"status": "ERROR", "error": str(e)}), 500
 
 
 @app.route("/api/customer-analysis/dashboard", methods=["GET"])
@@ -2197,7 +2023,7 @@ def get_customer_analysis_dashboard():
         return resp
 
     try:
-        data = query_customer_analysis_static_bq(PROJECT_ID)
+        data = _invoke_customer_analysis_dashboard()
         CUSTOMER_ANALYSIS_CACHE = data
         resp = jsonify(data)
         resp.headers["X-Cache"] = "MISS"
@@ -2211,7 +2037,7 @@ def get_customer_analysis_dashboard():
 
 @app.route("/api/customer-analysis/query", methods=["POST"])
 def post_customer_analysis_query():
-    """Handles natural language customer analysis queries, executing BigQuery AI pushdown and generating A2UI 0.9.1 components."""
+    """Handles natural language customer analysis queries via the Auditor Agent (A2UI 0.9.1)."""
     try:
         req_json = request.get_json(silent=True) or {}
         question = req_json.get("question", "").strip()
@@ -2219,246 +2045,11 @@ def post_customer_analysis_query():
         if not question:
             return jsonify({"status": "ERROR", "error": "Question is required"}), 400
 
-        result = process_customer_analysis_query(question, PROJECT_ID, conversation_history=history)
+        result = _invoke_customer_analysis_query(question, history=history)
         return jsonify(result)
     except Exception as e:
         logger.error(f"Error handling customer analysis dynamic query: {e}")
         return jsonify({"status": "ERROR", "error": str(e)}), 500
-
-
-def query_analytics_summary_data() -> Dict[str, Any]:
-    """Queries BigQuery for top-level KPIs for Tab 2 analytics."""
-    total_sessions = 28
-    avg_rating = 4.3
-    avg_latency = 2.4
-
-    try:
-        client = bigquery.Client(project=PROJECT_ID)
-        job_config = bigquery.QueryJobConfig(use_query_cache=False)
-        q = f"""
-            SELECT COUNT(*) as total, AVG(rating) as avg_score
-            FROM `{PROJECT_ID}.demo.customer_ratings`
-        """
-        rows = list(client.query(q, job_config=job_config).result())
-        if rows and rows[0]["total"] is not None:
-            total_sessions = int(rows[0]["total"])
-            if rows[0]["avg_score"] is not None:
-                avg_rating = round(float(rows[0]["avg_score"]), 1)
-
-        # Query BigQuery telemetry for average latency
-        try:
-            q_lat = f"""
-                SELECT AVG(total_ms)/1000.0 as avg_lat
-                FROM `{PROJECT_ID}.agent_telemetry.v_llm_response`
-                WHERE total_ms IS NOT NULL
-            """
-            lat_rows = list(client.query(q_lat, job_config=job_config).result())
-            if lat_rows and lat_rows[0]["avg_lat"] is not None:
-                avg_latency = round(float(lat_rows[0]["avg_lat"]), 1)
-        except Exception as e:
-            logger.info(f"BigQuery telemetry latency notice: {e}")
-    except Exception as e:
-        logger.info(f"BigQuery summary notice: {e}")
-
-    return {
-        "total_sessions": total_sessions,
-        "avg_rating": avg_rating,
-        "avg_latency_s": avg_latency,
-        "token_savings_percent": "28%",
-    }
-
-
-def query_analytics_charts_data() -> Dict[str, Any]:
-    """Queries BigQuery for chart datasets for Tab 2 analytics."""
-    ratings_dist = [1, 2, 4, 8, 13]
-    tools_breakdown = [14, 18, 11, 8, 12]
-    latency_labels = ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00"]
-    latency_avg = [2.8, 3.1, 2.4, 2.9, 2.1, 1.9, 1.8]
-    latency_p95 = [4.2, 4.6, 3.8, 4.1, 3.2, 2.9, 2.7]
-    tokens_time_labels = ["10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00"]
-    tokens_time_input = [1420, 2150, 3100, 3850, 4600, 5120, 4800]
-    tokens_time_output = [210, 320, 280, 240, 290, 270, 250]
-    tokens_time_total = [1630, 2470, 3380, 4090, 4890, 5390, 5050]
-    tokens_labels = ["Turn 1", "Turn 2", "Turn 3", "Turn 4", "Turn 5", "Turn 6"]
-    tokens_input = [140, 220, 310, 390, 470, 520]
-    tokens_output = [65, 85, 55, 48, 42, 38]
-
-    try:
-        client = bigquery.Client(project=PROJECT_ID)
-        job_config = bigquery.QueryJobConfig(use_query_cache=False)
-
-        # 1. Customer ratings distribution
-        q = f"""
-            SELECT rating, COUNT(*) as cnt
-            FROM `{PROJECT_ID}.demo.customer_ratings`
-            GROUP BY rating
-            ORDER BY rating ASC
-        """
-        counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
-        for row in client.query(q, job_config=job_config).result():
-            r = int(row["rating"])
-            if 1 <= r <= 5:
-                counts[r] = int(row["cnt"])
-        if sum(counts.values()) > 0:
-            ratings_dist = [counts[1], counts[2], counts[3], counts[4], counts[5]]
-
-        # 2. Tools breakdown from agent_telemetry.v_tool_completed
-        tool_keys = [
-            "check_order_status",
-            "search_product_catalog",
-            "lookup_warranty_policy",
-            "initiate_return",
-            "lookup_billing_and_refund_status",
-        ]
-        tool_counts = {k: 0 for k in tool_keys}
-        try:
-            q_tools = f"""
-                SELECT tool_name, COUNT(*) as cnt
-                FROM `{PROJECT_ID}.agent_telemetry.v_tool_completed`
-                GROUP BY tool_name
-            """
-            for row in client.query(q_tools, job_config=job_config).result():
-                tname = row["tool_name"]
-                if tname in tool_counts:
-                    tool_counts[tname] = int(row["cnt"])
-            if sum(tool_counts.values()) > 0:
-                tools_breakdown = [tool_counts[k] for k in tool_keys]
-        except Exception as e:
-            logger.info(f"BigQuery tools view query notice: {e}")
-
-        # 3. Latency timeline from agent_telemetry.v_llm_response
-        try:
-            q_latency = f"""
-                SELECT
-                    bucket_time,
-                    FORMAT_TIMESTAMP('%H:%M', bucket_time) as time_label_hm,
-                    FORMAT_TIMESTAMP('%m/%d %H:%M', bucket_time) as time_label_full,
-                    avg_s,
-                    p95_s
-                FROM (
-                    SELECT
-                        TIMESTAMP_TRUNC(timestamp, MINUTE) as bucket_time,
-                        ROUND(AVG(total_ms) / 1000.0, 2) as avg_s,
-                        ROUND(APPROX_QUANTILES(total_ms / 1000.0, 100)[OFFSET(95)], 2) as p95_s
-                    FROM `{PROJECT_ID}.agent_telemetry.v_llm_response`
-                    WHERE total_ms IS NOT NULL
-                    GROUP BY bucket_time
-                    ORDER BY bucket_time DESC
-                    LIMIT 8
-                )
-                ORDER BY bucket_time ASC
-            """
-            lat_rows = list(client.query(q_latency, job_config=job_config).result())
-            if lat_rows:
-                has_multidays = len(set(r["bucket_time"].date() for r in lat_rows)) > 1
-                latency_labels = [r["time_label_full" if has_multidays else "time_label_hm"] for r in lat_rows]
-                latency_avg = [float(r["avg_s"]) for r in lat_rows]
-                latency_p95 = [float(r["p95_s"]) for r in lat_rows]
-        except Exception as e:
-            logger.info(f"BigQuery latency view query notice: {e}")
-
-        # 4. Token consumption over time timeline from agent_telemetry.v_llm_response
-        try:
-            q_tokens_time = f"""
-                SELECT
-                    bucket_time,
-                    FORMAT_TIMESTAMP('%H:%M', bucket_time) as time_label_hm,
-                    FORMAT_TIMESTAMP('%m/%d %H:%M', bucket_time) as time_label_full,
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens
-                FROM (
-                    SELECT
-                        TIMESTAMP_TRUNC(timestamp, MINUTE) as bucket_time,
-                        CAST(SUM(usage_prompt_tokens) AS INT64) as prompt_tokens,
-                        CAST(SUM(usage_completion_tokens) AS INT64) as completion_tokens,
-                        CAST(SUM(COALESCE(usage_total_tokens, usage_prompt_tokens + usage_completion_tokens)) AS INT64) as total_tokens
-                    FROM `{PROJECT_ID}.agent_telemetry.v_llm_response`
-                    WHERE usage_prompt_tokens IS NOT NULL AND usage_completion_tokens IS NOT NULL
-                    GROUP BY bucket_time
-                    ORDER BY bucket_time DESC
-                    LIMIT 8
-                )
-                ORDER BY bucket_time ASC
-            """
-            token_time_rows = list(client.query(q_tokens_time, job_config=job_config).result())
-            if token_time_rows:
-                has_multidays = len(set(r["bucket_time"].date() for r in token_time_rows)) > 1
-                tokens_time_labels = [r["time_label_full" if has_multidays else "time_label_hm"] for r in token_time_rows]
-                tokens_time_input = [int(r["prompt_tokens"]) for r in token_time_rows]
-                tokens_time_output = [int(r["completion_tokens"]) for r in token_time_rows]
-                tokens_time_total = [int(r["total_tokens"]) for r in token_time_rows]
-        except Exception as e:
-            logger.info(f"BigQuery tokens timeline view query notice: {e}")
-
-        # 5. Token usage per turn from agent_telemetry.v_llm_response
-        try:
-            q_tokens_session = f"""
-                WITH latest_session AS (
-                    SELECT session_id
-                    FROM `{PROJECT_ID}.agent_telemetry.v_llm_response`
-                    WHERE session_id IS NOT NULL
-                    ORDER BY timestamp DESC
-                    LIMIT 1
-                )
-                SELECT
-                    usage_prompt_tokens,
-                    usage_completion_tokens
-                FROM `{PROJECT_ID}.agent_telemetry.v_llm_response`
-                WHERE session_id = (SELECT session_id FROM latest_session)
-                  AND usage_prompt_tokens IS NOT NULL 
-                  AND usage_completion_tokens IS NOT NULL
-                ORDER BY timestamp ASC
-                LIMIT 8
-            """
-            token_rows = list(client.query(q_tokens_session, job_config=job_config).result())
-            if not token_rows:
-                q_tokens_fb = f"""
-                    SELECT
-                        usage_prompt_tokens,
-                        usage_completion_tokens
-                    FROM `{PROJECT_ID}.agent_telemetry.v_llm_response`
-                    WHERE usage_prompt_tokens IS NOT NULL AND usage_completion_tokens IS NOT NULL
-                    ORDER BY timestamp DESC
-                    LIMIT 6
-                """
-                token_rows = list(client.query(q_tokens_fb, job_config=job_config).result())
-                if token_rows:
-                    token_rows.reverse()
-
-            if token_rows:
-                tokens_labels = [f"Turn {i+1}" for i in range(len(token_rows))]
-                tokens_input = [int(r["usage_prompt_tokens"]) for r in token_rows]
-                tokens_output = [int(r["usage_completion_tokens"]) for r in token_rows]
-        except Exception as e:
-            logger.info(f"BigQuery tokens view query notice: {e}")
-
-    except Exception as e:
-        logger.info(f"BigQuery ratings chart notice: {e}")
-
-    tokens_time_data = {
-        "labels": tokens_time_labels,
-        "input_tokens": tokens_time_input,
-        "output_tokens": tokens_time_output,
-        "total_tokens": tokens_time_total,
-    }
-
-    return {
-        "ratings_dist": ratings_dist,
-        "latency_timeline": {
-            "labels": latency_labels,
-            "avg": latency_avg,
-            "p95": latency_p95,
-        },
-        "tokens_timeline": tokens_time_data,
-        "tokens_over_time": tokens_time_data,
-        "tokens_by_turn": {
-            "labels": tokens_labels,
-            "input_tokens": tokens_input,
-            "output_tokens": tokens_output,
-        },
-        "tools_breakdown": tools_breakdown,
-    }
 
 
 def prewarm_tab_caches():
@@ -2471,21 +2062,21 @@ def prewarm_tab_caches():
 
     def _worker():
         global ANALYTICS_SUMMARY_CACHE, ANALYTICS_CHARTS_CACHE, CUSTOMER_ANALYSIS_CACHE
-        logger.info("[Startup Warmup] Pre-warming background caches for Tab 2 & Tab 3...")
+        logger.info("[Startup Warmup] Pre-warming background caches for Tab 2 & Tab 3 via Auditor Agent...")
         try:
-            ANALYTICS_SUMMARY_CACHE = query_analytics_summary_data()
+            ANALYTICS_SUMMARY_CACHE = _invoke_analytics_summary()
             logger.info("[Startup Warmup] Analytics summary cache pre-warmed successfully.")
         except Exception as e:
             logger.warning(f"[Startup Warmup] Error pre-warming analytics summary: {e}")
 
         try:
-            ANALYTICS_CHARTS_CACHE = query_analytics_charts_data()
+            ANALYTICS_CHARTS_CACHE = _invoke_analytics_charts()
             logger.info("[Startup Warmup] Analytics charts cache pre-warmed successfully.")
         except Exception as e:
             logger.warning(f"[Startup Warmup] Error pre-warming analytics charts: {e}")
 
         try:
-            CUSTOMER_ANALYSIS_CACHE = query_customer_analysis_static_bq(PROJECT_ID)
+            CUSTOMER_ANALYSIS_CACHE = _invoke_customer_analysis_dashboard()
             logger.info("[Startup Warmup] Customer analysis cache pre-warmed successfully.")
         except Exception as e:
             logger.warning(f"[Startup Warmup] Error pre-warming customer analysis: {e}")
@@ -2498,7 +2089,7 @@ def prewarm_tab_caches():
 
 @app.route("/api/analytics/summary")
 def analytics_summary():
-    """Returns top-level KPIs for the analytics dashboard with indefinite caching until manual refresh."""
+    """Returns top-level KPIs for the analytics dashboard via Auditor Agent with caching until manual refresh."""
     global ANALYTICS_SUMMARY_CACHE
     force_refresh = request.args.get("refresh", "false").lower() == "true"
 
@@ -2509,7 +2100,7 @@ def analytics_summary():
         return resp
 
     try:
-        data = query_analytics_summary_data()
+        data = _invoke_analytics_summary()
         ANALYTICS_SUMMARY_CACHE = data
         resp = jsonify(data)
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
@@ -2526,7 +2117,7 @@ def analytics_summary():
 
 @app.route("/api/analytics/charts")
 def analytics_charts():
-    """Returns chart datasets for Chart.js in Tab 2 with indefinite caching until manual refresh."""
+    """Returns chart datasets for Chart.js in Tab 2 via Auditor Agent with caching until manual refresh."""
     global ANALYTICS_CHARTS_CACHE
     force_refresh = request.args.get("refresh", "false").lower() == "true"
 
@@ -2537,7 +2128,7 @@ def analytics_charts():
         return resp
 
     try:
-        data = query_analytics_charts_data()
+        data = _invoke_analytics_charts()
         ANALYTICS_CHARTS_CACHE = data
         resp = jsonify(data)
         resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"

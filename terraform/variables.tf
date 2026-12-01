@@ -11,19 +11,32 @@ variable "region" {
 
 variable "bq_location" {
   type        = string
-  description = "BigQuery dataset location (e.g. US multi-region or regional)."
+  description = "BigQuery dataset and connection location (e.g. US multi-region or regional)."
   default     = "US"
 }
 
-variable "secret_name" {
+variable "github_deploy_key_secret_name" {
   type        = string
-  description = "Google Cloud Secret Manager secret name storing the GitHub PAT."
-  default     = "github-pat"
+  description = "Google Cloud Secret Manager secret name storing the GitHub SSH deploy key for OKF context sync."
+  default     = "github-deploy-key"
 }
 
-variable "github_pat" {
+variable "github_deploy_key" {
   type        = string
-  description = "GitHub Personal Access Token for OKF context commits. If empty, a placeholder is provisioned in Secret Manager."
+  description = "GitHub SSH private deploy key for OKF context commits. If non-empty, populates a secret version in Secret Manager (pass via TF_VAR_github_deploy_key rather than committing to tfvars)."
+  default     = ""
+  sensitive   = true
+}
+
+variable "gemini_api_key_secret_name" {
+  type        = string
+  description = "Google Cloud Secret Manager secret name storing the Gemini API key."
+  default     = "gemini-api-key"
+}
+
+variable "gemini_api_key" {
+  type        = string
+  description = "Gemini API key fallback for model inference. If non-empty, populates a secret version in Secret Manager (pass via TF_VAR_gemini_api_key rather than committing to tfvars)."
   default     = ""
   sensitive   = true
 }
@@ -46,13 +59,13 @@ variable "service_account_id" {
   default     = "experthub-app-sa"
 }
 
-variable "artifact_repository_id" {
+variable "artifact_repo" {
   type        = string
   description = "Artifact Registry Docker repository ID."
   default     = "cloud-run-source-deploy"
 }
 
-variable "frontend_service_name" {
+variable "service_name" {
   type        = string
   description = "Name of the Google Cloud Run frontend service."
   default     = "experthub-frontend"
@@ -112,3 +125,14 @@ variable "allow_public_allusers" {
   default     = false
 }
 
+variable "enable_iap" {
+  type        = bool
+  description = "Whether to enable Identity-Aware Proxy (IAP) on the Cloud Run frontend service."
+  default     = false
+}
+
+variable "iap_members" {
+  type        = list(string)
+  description = "List of IAM members (e.g. user:alice@example.com, group:team@example.com) granted roles/iap.httpsResourceAccessor when enable_iap is true."
+  default     = []
+}

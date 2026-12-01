@@ -1,15 +1,22 @@
 # Example Terraform variable configuration for Experthub demo
+# Copy to terraform.tfvars and fill in your project ID.
+# Pass sensitive values via environment variables instead of committing them here:
+#   export TF_VAR_github_deploy_key="$(cat ~/.ssh/experthub_deploy_key)"
+#   export TF_VAR_gemini_api_key="your-gemini-api-key"
+
 project_id                     = "your-gcp-project-id"
 region                         = "us-central1"
 bq_location                    = "US"
-secret_name                    = "github-pat"
-github_pat                     = "" # Set your GitHub Personal Access Token or leave empty for placeholder
 use_existing_service_account   = true
 existing_service_account_email = "" # Leave empty to auto-resolve <PROJECT_NUMBER>-compute@developer.gserviceaccount.com
-artifact_repository_id         = "cloud-run-source-deploy"
-frontend_service_name          = "experthub-frontend"
+artifact_repo                  = "cloud-run-source-deploy"
+service_name                   = "experthub-frontend"
+github_deploy_key_secret_name  = "github-deploy-key"
+gemini_api_key_secret_name     = "gemini-api-key"
 customer_service_agent_id      = "" # Populate if already deployed or leave blank
 customer_agent_id              = "" # Populate if already deployed or leave blank
 auditor_agent_id               = "" # Populate if already deployed or leave blank
 build_frontend_image           = true # Set true to automatically build image with Cloud Build
 deploy_vertex_agents           = true # Set true to automatically run agent deploy scripts
+enable_iap                     = false
+iap_members                    = [] # e.g. ["user:alice@example.com"] when enable_iap = true

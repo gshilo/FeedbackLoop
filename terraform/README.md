@@ -1,23 +1,25 @@
 # Experthub Demo - Terraform Infrastructure as Code
 
-This directory contains the complete **Terraform (HCL)** configuration to deploy the entire **ApexHome & Electro Self-Improving Agent System** demonstration on Google Cloud.
+This directory contains the complete **Terraform (HCL)** configuration to deploy the entire **ApexHome & Electro Self-Improving Agent System** demonstration into a brand-new or existing Google Cloud project.
 
 ---
 
 ## 1. Architecture Overview & Provisioned Resources
 
-The Terraform script declaratively defines, configures, and links all components required for the end-to-end demonstration:
+The Terraform configuration declaratively defines, configures, and links all components required for the end-to-end demonstration:
 
 ```mermaid
 flowchart TD
     subgraph GCP["Google Cloud Project (<YOUR_PROJECT_ID>)"]
         subgraph Services["API Services (google_project_service)"]
-            APIs["aiplatform, run, secretmanager,<br/>bigquery, cloudbuild, artifactregistry"]
+            APIs["aiplatform, run, secretmanager, bigquery,<br/>bigqueryconnection, bigquerystorage, cloudbuild,<br/>artifactregistry, logging, monitoring, cloudtrace, telemetry"]
         end
 
         subgraph IAM["Security & Identities"]
-            SA["Application Service Account<br/>(Compute Engine SA / experthub-sa)"]
-            Roles["IAM Roles: secretAccessor, dataEditor,<br/>jobUser, aiplatform.user, run.invoker"]
+            SA["Application Service Account<br/>(Compute Engine SA / experthub-app-sa)"]
+            RESA["Reasoning Engine Service Agent<br/>(gcp-sa-aiplatform-re)"]
+            SARoles["App SA Roles: aiplatform.user, secretAccessor,<br/>run.invoker, cloudbuild.builds.builder, logWriter"]
+            RESARoles["Reasoning Engine Roles: aiplatform.user, bigquery.dataEditor,<br/>bigquery.jobUser, secretAccessor, cloudtrace.agent, logWriter"]
         end
 
         subgraph Storage_Config["Storage & Secrets"]
@@ -25,14 +27,15 @@ flowchart TD
             AR["Artifact Registry<br/>(cloud-run-source-deploy)"]
         end
 
-        subgraph Observability["BigQuery Data Engine"]
+        subgraph Observability["BigQuery Data & AI Engine"]
             BQTele["Dataset: agent_telemetry"]
             BQDemo["Dataset: demo"]
             BQTable["Table: demo.customer_ratings"]
+            BQConn["Cloud Resource Connection: us.gemini<br/>(roles/aiplatform.user)"]
         end
 
         subgraph Compute["Serverless Compute"]
-            CloudRun["Cloud Run Service: experthub-frontend<br/>(Flask App + SSE + Dashboard)"]
+            CloudRun["Cloud Run Service: experthub-frontend<br/>(Flask App + SSE + Dashboard, cpu_idle=false)"]
         end
 
         subgraph AgentEngine["Vertex AI Agent Engine"]
@@ -44,14 +47,17 @@ flowchart TD
 
     APIs --> CloudRun
     APIs --> AgentEngine
-    SA --> Roles
+    SA --> SARoles
+    RESA --> RESARoles
     CloudRun --> SA
     CloudRun --> SecMgr
-    CloudRun --> BQTele
-    CloudRun --> BQTable
     CloudRun --> CustAgent
     CloudRun --> CSAgent
     CloudRun --> AudAgent
+    AgentEngine --> RESA
+    AgentEngine --> BQTele
+    AgentEngine --> BQTable
+    AgentEngine --> BQConn
 ```
 
 ### Resource Inventory:
@@ -59,35 +65,33 @@ flowchart TD
    - Vertex AI (`aiplatform.googleapis.com`)
    - Cloud Run (`run.googleapis.com`)
    - Secret Manager (`secretmanager.googleapis.com`)
-   - BigQuery (`bigquery.googleapis.com`)
+   - BigQuery (`bigquery.googleapis.com`), BigQuery Connection (`bigqueryconnection.googleapis.com`), BigQuery Storage (`bigquerystorage.googleapis.com`)
    - Cloud Build (`cloudbuild.googleapis.com`)
    - Artifact Registry (`artifactregistry.googleapis.com`)
-   - Resource Manager (`cloudresourcemanager.googleapis.com`)
-   - Cloud IAM (`iam.googleapis.com`)
+   - Resource Manager (`cloudresourcemanager.googleapis.com`), Compute Engine (`compute.googleapis.com`), Cloud IAM (`iam.googleapis.com`), Service Usage (`serviceusage.googleapis.com`)
    - Cloud Storage (`storage.googleapis.com`, used for `adk deploy agent_engine` staging buckets only)
+   - Observability / OpenTelemetry (`logging.googleapis.com`, `monitoring.googleapis.com`, `cloudtrace.googleapis.com`, `telemetry.googleapis.com`)
+   - Identity-Aware Proxy (`iap.googleapis.com`, enabled conditionally when `enable_iap = true`)
 2. **Service Account & IAM (`google_project_iam_member`):**
-   - Configures least-privilege roles for runtime workloads:
-     - `roles/secretmanager.secretAccessor`
-     - `roles/bigquery.dataEditor`
-     - `roles/bigquery.jobUser`
-     - `roles/aiplatform.user`
-     - `roles/run.invoker`
-3. **Secret Manager (`google_secret_manager_secret`):**
-   - `github-deploy-key`: Stores the GitHub SSH deploy key for Open Knowledge Format (OKF) dynamic context sync with `gshilo/experthub_context` (`new_version` branch for Auditor Agent, `main` branch for Customer Service Agent).
-   - `gemini-api-key`: Stores the Gemini API key for model inference.
-   - Secret access IAM policy binding for the compute workload.
-4. **BigQuery Engine (`google_bigquery_dataset`, `google_bigquery_table`):**
+   - Application SA (`local.sa_roles`): `roles/secretmanager.secretAccessor`, `roles/aiplatform.user`, `roles/serviceusage.serviceUsageConsumer`, `roles/run.invoker`, `roles/storage.admin`, `roles/artifactregistry.writer`, `roles/logging.logWriter`, `roles/cloudbuild.builds.builder` (no direct BigQuery roles — frontend delegates all BigQuery access to Vertex AI Agent Engine).
+   - Reasoning Engine Service Agent (`local.reasoning_engine_roles`): `roles/aiplatform.user`, `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/secretmanager.secretAccessor`, `roles/storage.objectAdmin`, `roles/serviceusage.serviceUsageConsumer`, `roles/cloudtrace.agent`, `roles/logging.logWriter`.
+   - BigQuery `us.gemini` Connection SA: `roles/aiplatform.user`.
+3. **Secret Manager (`google_secret_manager_secret`, `google_secret_manager_secret_version`):**
+   - `github-deploy-key` (customizable via `github_deploy_key_secret_name`): Stores the GitHub SSH deploy key for Open Knowledge Format (OKF) dynamic context sync. Optionally populated when `github_deploy_key` is provided via `TF_VAR_github_deploy_key`.
+   - `gemini-api-key` (customizable via `gemini_api_key_secret_name`): Stores the Gemini API key fallback. Optionally populated when `gemini_api_key` is provided via `TF_VAR_gemini_api_key`.
+   - Secret access IAM policy bindings for the application service account.
+4. **BigQuery Engine (`google_bigquery_dataset`, `google_bigquery_table`, `google_bigquery_connection`):**
    - Dataset `agent_telemetry`: Populated by ADK 2.0 `BigQueryAgentAnalyticsPlugin` with token counts, latencies, and tool calls.
    - Dataset `demo`: Dedicated dataset for application data.
    - Table `demo.customer_ratings`: Stores post-conversation CSAT ratings (1–5) and customer feedback (`customer_id`, `customer_name`, `rating`, `description`, `timestamp`).
+   - Cloud Resource Connection `gemini` (`us.gemini` when `bq_location = "US"`): Enables BigQuery `AI.IF` / `AI.GENERATE` / `AI.CLASSIFY` / `AI.SCORE` SQL queries against Vertex AI Gemini.
 5. **Artifact Registry (`google_artifact_registry_repository`):**
    - Docker container repository for Cloud Run frontend builds.
 6. **Container Build & Agent Deployers (`null_resource` / provisioners):**
-   - Automated Cloud Build trigger (`build_frontend_image`) for compiling and pushing the frontend image.
-   - Automated deployment provisioners (`deploy_vertex_agents`) for registering Reasoning Engines to Vertex AI Agent Engine.
+   - Automated Cloud Build trigger (`build_frontend_image`) for compiling and pushing the frontend image, with `BUILD_REVISION_HASH` injected into Cloud Run to force a fresh revision on rebuilds.
+   - Automated deployment provisioners (`deploy_vertex_agents`) for registering `customer_service_agent`, `customer_agent`, and `auditor_agent` to Vertex AI Agent Engine.
 7. **Cloud Run Frontend (`google_cloud_run_v2_service`):**
-   - Multi-container serverless runtime serving the Flask web application, Server-Sent Events (SSE) streaming engine, and analytics dashboard.
-   - Includes CPU and memory resource bounds, environment variable injection, startup probe, and unauthenticated/invoker configuration.
+   - Serverless runtime serving the Flask web application, Server-Sent Events (SSE) streaming engine, and analytics dashboard with always-allocated CPU (`cpu_idle = false`), Vertex AI environment variables (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_LOCATION=global`, `VERTEX_AI_LOCATION=global`), startup probe, and optional opt-in IAP (`enable_iap`, `iap_members`).
 
 ---
 
@@ -97,33 +101,48 @@ flowchart TD
 terraform/
 ├── versions.tf               # Terraform requirements and Google provider definitions
 ├── variables.tf              # Input variables with descriptions, types, and defaults
-├── main.tf                   # Primary resource declarations (APIs, IAM, BigQuery, Secrets, Cloud Run)
-├── outputs.tf                # Deployment outputs (Cloud Run URL, dataset IDs, agent IDs)
-├── terraform.tfvars          # Project-specific variable assignments
+├── main.tf                   # Primary resource declarations (APIs, IAM, Secrets, BigQuery, Cloud Run)
+├── outputs.tf                # Deployment outputs (Cloud Run URL, dataset/connection IDs, agent IDs)
 ├── terraform.tfvars.example  # Reference variable template for other environments
 └── README.md                 # This documentation file
 ```
 
 ---
 
-## 3. Quick Start Deployment
+## 3. Clean-Project Quick Start
 
 ### Prerequisites
 - [Terraform](https://developer.hashicorp.com/terraform/downloads) ≥ v1.5.0 installed.
-- [Google Cloud CLI (`gcloud`)](https://cloud.google.com/sdk/docs/install) authenticated:
+- [Google Cloud CLI (`gcloud`)](https://cloud.google.com/sdk/docs/install) and `bq` CLI installed and authenticated:
   ```bash
+  gcloud auth login
   gcloud auth application-default login
   gcloud config set project <YOUR_PROJECT_ID>
   ```
+- Python 3 (`python3` with `venv`) available locally for Vertex AI Agent Engine deployment scripts.
+- Billing enabled on `<YOUR_PROJECT_ID>`.
 
-### Automated Deployment Script
-From the repository root, run `./deploy_terraform.sh`, which auto-detects your active `gcloud` / `GOOGLE_CLOUD_PROJECT` project or accepts `--project`:
+### Populating Secrets on a Brand-New Project
+Pass secret values via `TF_VAR_*` environment variables (recommended — never commit secrets to `terraform.tfvars`):
 ```bash
-./deploy_terraform.sh --project <YOUR_PROJECT_ID>
+export TF_VAR_github_deploy_key="$(cat ~/.ssh/experthub_deploy_key)"
+export TF_VAR_gemini_api_key="your-gemini-api-key"
+```
+Alternatively, pass `--github-deploy-key-file` / `--gemini-api-key` to `./deploy_terraform.sh`, or add versions directly to Secret Manager after provisioning:
+```bash
+gcloud secrets versions add github-deploy-key --data-file=/path/to/deploy_key --project=<YOUR_PROJECT_ID>
+printf '%s' "your-gemini-api-key" | gcloud secrets versions add gemini-api-key --data-file=- --project=<YOUR_PROJECT_ID>
 ```
 
+### Automated Deployment Script (Recommended)
+From the repository root, run `./deploy_terraform.sh`:
+```bash
+./deploy_terraform.sh --project <YOUR_PROJECT_ID> --build-image --deploy-agents
+```
+The script validates prerequisites, selects a per-project Terraform workspace, imports any pre-existing resources, builds the frontend image, deploys the three Vertex AI agents, and synchronizes their Agent Engine IDs into Cloud Run.
+
 ### Manual Terraform Execution
-Alternatively, copy `terraform.tfvars.example` to `terraform.tfvars` (or pass `-var="project_id=<YOUR_PROJECT_ID>"`) from within the `terraform/` directory:
+Alternatively, copy `terraform.tfvars.example` to `terraform.tfvars` from within the `terraform/` directory:
 ```bash
 cp terraform.tfvars.example terraform.tfvars
 terraform init
@@ -141,33 +160,39 @@ terraform apply -auto-approve -var="project_id=<YOUR_PROJECT_ID>"
 
 ## 4. Configuration Variables
 
-Variables can be customized in `terraform.tfvars` or supplied via command-line flags `-var="key=value"`:
+Variables can be customized in `terraform.tfvars`, via `TF_VAR_<name>` environment variables, or supplied via command-line flags `-var="key=value"`:
 
 | Variable | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `project_id` | `string` | *(required)* | GCP Project ID. |
 | `region` | `string` | `"us-central1"` | GCP Region for Cloud Run, Artifact Registry, and Vertex AI. |
-| `bq_location` | `string` | `"US"` | BigQuery location (`US` multi-region or regional). |
-| `secret_name` | `string` | `"github-pat"` | Secret Manager secret name for GitHub token. |
-| `github_pat` | `string` (sensitive) | `""` | GitHub Personal Access Token. |
-| `use_existing_service_account`| `bool` | `true` | Use Compute Engine default SA instead of creating new SA. |
-| `existing_service_account_email`| `string` | `""` *(auto-resolves `<number>-compute@...`)* | Email of existing service account. |
-| `artifact_repository_id` | `string` | `"cloud-run-source-deploy"` | Artifact Registry Docker repository ID. |
-| `frontend_service_name` | `string` | `"experthub-frontend"` | Name of Cloud Run frontend service. |
+| `bq_location` | `string` | `"US"` | BigQuery dataset and connection location (`US` multi-region or regional). |
+| `github_deploy_key_secret_name` | `string` | `"github-deploy-key"` | Secret Manager secret name for the GitHub SSH deploy key. |
+| `github_deploy_key` | `string` (sensitive) | `""` | GitHub SSH private deploy key value. Populates a secret version when non-empty. |
+| `gemini_api_key_secret_name` | `string` | `"gemini-api-key"` | Secret Manager secret name for the Gemini API key. |
+| `gemini_api_key` | `string` (sensitive) | `""` | Gemini API key fallback value. Populates a secret version when non-empty. |
+| `use_existing_service_account` | `bool` | `true` | Use Compute Engine default SA instead of creating a new SA. |
+| `existing_service_account_email` | `string` | `""` *(auto-resolves `<number>-compute@...`)* | Email of existing service account. |
+| `service_account_id` | `string` | `"experthub-app-sa"` | Service account ID to create when `use_existing_service_account = false`. |
+| `artifact_repo` | `string` | `"cloud-run-source-deploy"` | Artifact Registry Docker repository ID. |
+| `service_name` | `string` | `"experthub-frontend"` | Name of the Cloud Run frontend service. |
 | `frontend_image` | `string` | `""` | Optional explicit container image URI. |
 | `build_frontend_image` | `bool` | `false` | Build frontend container with Cloud Build during apply. |
 | `deploy_vertex_agents` | `bool` | `true` | Trigger agent deployment scripts during apply. |
+| `enable_reasoning_engine_iam` | `bool` | `false` | Bind IAM roles to the Reasoning Engine Service Agent (auto-enabled when `deploy_vertex_agents = true`). |
 | `customer_service_agent_id` | `string` | `""` | Vertex AI Reasoning Engine ID for Customer Service Agent. |
 | `customer_agent_id` | `string` | `""` | Vertex AI Reasoning Engine ID for Customer Simulator. |
 | `auditor_agent_id` | `string` | `""` | Vertex AI Reasoning Engine ID for Auditor Agent. |
 | `invoker_iam_disabled` | `bool` | `true` | Disable Cloud Run IAM check (allows public traffic in domain-restricted orgs). |
 | `allow_public_allusers` | `bool` | `false` | Bind `allUsers` to `roles/run.invoker` if organization policy permits. |
+| `enable_iap` | `bool` | `false` | Opt-in Identity-Aware Proxy (IAP) protection for Cloud Run (`iap.googleapis.com` + native `iap_enabled` + service-scoped IAP IAM). |
+| `iap_members` | `list(string)` | `[]` | IAM principals granted `roles/iap.httpsResourceAccessor` when `enable_iap = true`. |
 
 ---
 
 ## 5. Automated Build & Deploy Flags
 
-If you are provisioning from scratch in a fresh GCP project, you can enable end-to-end building and agent staging via CLI flags (`./deploy_terraform.sh --build-image --deploy-agents`) or in `terraform.tfvars`:
+If you are provisioning from scratch in a fresh GCP project, enable end-to-end building and agent staging via CLI flags (`./deploy_terraform.sh --build-image --deploy-agents`) or in `terraform.tfvars`:
 
 ```hcl
 build_frontend_image = true
@@ -176,29 +201,31 @@ deploy_vertex_agents = true
 
 When enabled:
 1. Terraform triggers `gcloud builds submit` to package the root `Dockerfile` and push it to Artifact Registry.
-2. Terraform triggers each component's `deploy.py` to register `customer_service_agent`, `customer_agent`, and `auditor_agent` in Vertex AI Agent Engine.
-3. Terraform creates and starts the Cloud Run frontend pointing to the freshly built image and agent endpoints.
+2. Terraform creates/updates `.venv` and triggers each component's `deploy.py` to register `customer_service_agent`, `customer_agent`, and `auditor_agent` in Vertex AI Agent Engine.
+3. Terraform creates and starts the Cloud Run frontend pointing to the freshly built image (with `BUILD_REVISION_HASH` ensuring a new revision rolls out whenever frontend sources change).
 
 ---
 
 ## 6. Outputs
 
-Upon successful completion, Terraform displays key resource URIs:
+Upon successful completion, Terraform displays key resource URIs and identifiers:
 
 ```text
 Outputs:
 
-artifact_registry_repository = "cloud-run-source-deploy"
+artifact_registry_repository = "projects/<PROJECT_ID>/locations/us-central1/repositories/cloud-run-source-deploy"
 bigquery_datasets = {
   "agent_telemetry" = "agent_telemetry"
   "demo" = "demo"
 }
+bq_gemini_connection_id = "projects/<PROJECT_ID>/locations/US/connections/gemini"
 customer_ratings_table = "demo.customer_ratings"
 frontend_service_name = "experthub-frontend"
 frontend_url = "https://experthub-frontend-<hash>-uc.a.run.app"
 project_id = "<YOUR_PROJECT_ID>"
 region = "us-central1"
-secret_manager_github_pat = "projects/<PROJECT_NUMBER>/secrets/github-pat"
+secret_manager_gemini_api_key = "projects/<PROJECT_NUMBER>/secrets/gemini-api-key"
+secret_manager_github_deploy_key = "projects/<PROJECT_NUMBER>/secrets/github-deploy-key"
 service_account_email = "<PROJECT_NUMBER>-compute@developer.gserviceaccount.com"
 vertex_ai_agent_ids = {
   "auditor_agent" = ""
@@ -224,8 +251,8 @@ curl -s $(terraform output -raw frontend_url)/api/analytics/summary
 
 ## 8. Teardown / Cleanup
 
-To safely destroy the provisioned demo resources:
+To destroy the provisioned demo resources:
 ```bash
 terraform destroy
 ```
-*(Note: BigQuery datasets and Secret Manager secrets have deletion protections and retention safeguards enabled by default to prevent accidental data loss.)*
+*(Note: `google_bigquery_table.customer_ratings` and `google_cloud_run_v2_service.frontend` set `deletion_protection = false` so demo teardown succeeds cleanly, while `google_bigquery_dataset.agent_telemetry` and `google_bigquery_dataset.demo` set `delete_contents_on_destroy = false` to prevent accidental deletion of non-empty datasets.)*
