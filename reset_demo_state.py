@@ -8,6 +8,13 @@ Resets the state of the system for a fresh demo run:
    - agent_telemetry.agent_events
 2. In GitHub repository https://github.com/gshilo/experthub_context.git (via Secret Manager `github-deploy-key`):
    - Removes all files from branch `new_version`, merges into `main`, and pushes both branches (restoring Customer Service Agent to baseline demeanor)
+
+IMPORTANT (BigQuery / Agent Engine telemetry):
+NEVER delete/recreate the `agent_telemetry` dataset or drop `agent_events` while
+Vertex AI Agent Engine is warm. `BigQueryAgentAnalyticsPlugin` caches table
+creation in-process, so dropping or recreating the dataset/table breaks subsequent
+Storage Write API writes (`403 ... (or it may not exist)`). Always use
+`TRUNCATE TABLE`, and skip gracefully if a table has not been lazily created yet.
 """
 
 import argparse
@@ -104,6 +111,24 @@ def get_deploy_key(project_id: str, secret_id: str = "github-deploy-key") -> Opt
     return None
 
 
+def _is_not_found_error(exc: Exception) -> bool:
+    """Returns True if exc represents a BigQuery 404 NotFound error."""
+    try:
+        from google.api_core.exceptions import NotFound
+        if isinstance(exc, NotFound):
+            return True
+    except ImportError:
+        pass
+    if getattr(exc, "code", None) == 404:
+        return True
+    return type(exc).__name__ == "NotFound"
+
+
+def _is_bq_cli_not_found(output: str) -> bool:
+    """Returns True if `bq` CLI output indicates a missing table or dataset."""
+    return "not found" in output.lower()
+
+
 def _truncate_bigquery_via_cli(project_id: str, tables: list, dry_run: bool = False) -> bool:
     """Fallback to truncate BigQuery tables using the `bq` CLI."""
     if not shutil.which("bq"):
@@ -123,6 +148,9 @@ def _truncate_bigquery_via_cli(project_id: str, tables: list, dry_run: bool = Fa
             )
             if show_res.returncode != 0:
                 err = show_res.stderr.strip() or show_res.stdout.strip()
+                if _is_bq_cli_not_found(err):
+                    print(f"[INFO] Table '{full_table_id}' does not exist yet (404 NotFound); skipping truncation.")
+                    continue
                 raise RuntimeError(f"bq show failed: {err}")
             table_info = json.loads(show_res.stdout)
             current_rows = table_info.get("numRows", "unknown")
@@ -141,6 +169,9 @@ def _truncate_bigquery_via_cli(project_id: str, tables: list, dry_run: bool = Fa
             )
             if q_res.returncode != 0:
                 err = q_res.stderr.strip() or q_res.stdout.strip()
+                if _is_bq_cli_not_found(err):
+                    print(f"[INFO] Table '{full_table_id}' does not exist yet (404 NotFound); skipping truncation.")
+                    continue
                 raise RuntimeError(f"bq query failed: {err}")
 
             print("    [OK] Truncated successfully via bq CLI.")
@@ -152,7 +183,14 @@ def _truncate_bigquery_via_cli(project_id: str, tables: list, dry_run: bool = Fa
 
 
 def truncate_bigquery_tables(project_id: str, dry_run: bool = False) -> bool:
-    """Truncates demo.customer_ratings and agent_telemetry.agent_events."""
+    """Truncates demo.customer_ratings and agent_telemetry.agent_events.
+
+    WARNING: Never delete/recreate the `agent_telemetry` dataset or drop
+    `agent_events` while Vertex AI Agent Engine is warm; `BigQueryAgentAnalyticsPlugin`
+    caches table creation and drops batches with Storage Write API 403 errors if
+    the table/dataset is recreated underneath it. Always use `TRUNCATE TABLE` and
+    skip gracefully on 404 NotFound when a table has not been lazily created yet.
+    """
     print("\n--- [1/2] BigQuery Table Truncation ---")
     tables = [
         "demo.customer_ratings",
@@ -181,6 +219,8 @@ def truncate_bigquery_tables(project_id: str, dry_run: bool = False) -> bool:
                 print(f"    [DRY-RUN] Would execute: TRUNCATE TABLE `{full_table_id}`")
                 continue
 
+            # Always TRUNCATE TABLE (never DROP TABLE or delete/recreate the dataset)
+            # so warm Agent Engine instances keep writing to the same BigQuery table.
             query = f"TRUNCATE TABLE `{full_table_id}`"
             job = client.query(query)
             job.result()  # Wait for query to complete
@@ -188,6 +228,9 @@ def truncate_bigquery_tables(project_id: str, dry_run: bool = False) -> bool:
             updated_table = client.get_table(full_table_id)
             print(f"    [OK] Truncated successfully. New row count = {updated_table.num_rows}")
         except Exception as e:
+            if _is_not_found_error(e):
+                print(f"[INFO] Table '{full_table_id}' does not exist yet (404 NotFound); skipping truncation.")
+                continue
             print(f"    [ERROR] Failed to truncate table '{full_table_id}': {e}", file=sys.stderr)
             success = False
 

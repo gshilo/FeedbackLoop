@@ -6,6 +6,8 @@ and dynamic Open Knowledge Format (OKF) context integration from GitHub.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import os
 import pathlib
@@ -15,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import weakref
 from typing import Any, Dict, List, Optional
 
 import google.auth
@@ -731,11 +734,25 @@ def lookup_billing_and_refund_status(order_id: str) -> str:
 
 
 # =====================================================================
-# BigQuery Telemetry Dataset Verification
+# BigQuery Telemetry Dataset Verification & Warm-Container Recovery
 # =====================================================================
+
+_BQ_HEALTH_CHECK_TTL = float(os.environ.get("BQ_TELEMETRY_HEALTH_CHECK_TTL", "10.0"))
+
+
+def _is_bq_not_found_error(exc: Exception) -> bool:
+    """Returns True when an exception indicates a missing BigQuery dataset or table (404)."""
+    if getattr(exc, "code", None) == 404:
+        return True
+    if type(exc).__name__ == "NotFound":
+        return True
+    msg = str(exc).lower()
+    return "not found" in msg and ("table" in msg or "dataset" in msg)
+
 
 def ensure_bigquery_telemetry_dataset(project_id: str, dataset_id: str = "agent_telemetry") -> None:
     """Ensures BigQuery dataset exists for agent telemetry logging."""
+    client = None
     try:
         client = bigquery.Client(project=project_id)
         dataset_ref = bigquery.DatasetReference(project_id, dataset_id)
@@ -753,6 +770,291 @@ def ensure_bigquery_telemetry_dataset(project_id: str, dataset_id: str = "agent_
             f"Could not verify/create BigQuery dataset '{dataset_id}': {e}. "
             "Telemetry plugin will attempt initialization or run in local buffer mode."
         )
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+class ResilientBigQueryAgentAnalyticsPlugin(BigQueryAgentAnalyticsPlugin):
+    """BigQueryAgentAnalyticsPlugin with warm-container recovery if dataset/table is recreated.
+
+    BigQueryAgentAnalyticsPlugin caches `_started`, `_schema_ready`, and Storage Write API
+    stream/writer state in memory. If the dataset or `agent_events` table is deleted and
+    recreated empty while the Reasoning Engine container stays warm, subsequent writes fail
+    with 403/404 and drop every batch until restart.
+
+    This subclass performs a lightweight, TTL-cached `get_table` check before agent turns
+    (and invalidates the TTL immediately if drop counters increase on flush). When a 404
+    NotFound is detected, it re-ensures the dataset, tears down stale writer state, resets
+    cached schema/startup flags, and re-initializes the plugin so `agent_events` and all
+    `v_*` analytics views are recreated automatically.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        health_check_ttl: float = _BQ_HEALTH_CHECK_TTL,
+        **kwargs: Any,
+    ) -> None:
+        self._health_check_ttl = max(0.0, float(health_check_ttl))
+        self._last_table_check_at = 0.0
+        self._last_known_drop_total = 0
+        self._health_check_locks: weakref.WeakKeyDictionary[Any, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
+        super().__init__(*args, **kwargs)
+
+    def __getstate__(self) -> dict[str, Any]:
+        parent_getstate = getattr(super(), "__getstate__", None)
+        state = parent_getstate() if callable(parent_getstate) else self.__dict__.copy()
+        state["_health_check_locks"] = None
+        state["_last_table_check_at"] = 0.0
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        state.setdefault("_health_check_ttl", _BQ_HEALTH_CHECK_TTL)
+        state.setdefault("_last_table_check_at", 0.0)
+        state.setdefault("_last_known_drop_total", 0)
+        state.pop("_health_check_locks", None)
+        parent_setstate = getattr(super(), "__setstate__", None)
+        if callable(parent_setstate):
+            parent_setstate(state)
+        else:
+            self.__dict__.update(state)
+        self._health_check_locks = weakref.WeakKeyDictionary()
+
+    def _get_health_check_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        locks = getattr(self, "_health_check_locks", None)
+        if locks is None:
+            locks = weakref.WeakKeyDictionary()
+            self._health_check_locks = locks
+        lock = locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[loop] = lock
+        return lock
+
+    def _check_table_exists_sync(self, full_table_id: str) -> None:
+        existing_client = getattr(self, "client", None)
+        if existing_client is not None:
+            existing_client.get_table(full_table_id)
+            return
+
+        creds = getattr(self, "_credentials", None)
+        temp_client = (
+            bigquery.Client(project=self.project_id, credentials=creds)
+            if creds is not None
+            else bigquery.Client(project=self.project_id)
+        )
+        try:
+            temp_client.get_table(full_table_id)
+        finally:
+            close_fn = getattr(temp_client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    async def _shutdown_stale_writer(self) -> None:
+        """Best-effort shutdown of stale writer/transport across google-adk versions."""
+        shutdown_fn = getattr(self, "shutdown", None)
+        if callable(shutdown_fn):
+            try:
+                sig = inspect.signature(shutdown_fn)
+                kwargs: dict[str, Any] = {}
+                if "timeout" in sig.parameters:
+                    kwargs["timeout"] = 2.0
+                if "close_background_transport" in sig.parameters:
+                    kwargs["close_background_transport"] = True
+                res = shutdown_fn(**kwargs)
+                if inspect.isawaitable(res):
+                    await res
+                return
+            except Exception as e:
+                logger.warning(
+                    "Best-effort plugin shutdown during BigQuery telemetry recovery raised: %s",
+                    e,
+                )
+
+        close_fn = getattr(self, "close", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as e:
+                logger.warning(
+                    "Best-effort plugin close during BigQuery telemetry recovery raised: %s",
+                    e,
+                )
+
+    async def _reset_for_table_recovery(self) -> None:
+        """Tears down stale writer/stream state and clears cached table/schema readiness flags."""
+        await self._shutdown_stale_writer()
+
+        # Reset cached readiness and backoff flags across google-adk versions.
+        # Notably, ADK 2.x intentionally preserves `_schema_ready = True` across
+        # shutdown(), so clearing it here is essential to recreate `agent_events`
+        # and `v_*` views on next `_lazy_setup()`.
+        for attr, value in (
+            ("_schema_ready", False),
+            ("_started", False),
+            ("_startup_error", None),
+            ("_setup_failures", 0),
+            ("_setup_retry_at", 0.0),
+            ("_write_stream_name", None),
+            ("_table_created", False),
+            ("_views_created", False),
+        ):
+            if hasattr(self, attr) or attr in ("_schema_ready", "_started"):
+                setattr(self, attr, value)
+
+        # Defensively clear any leftover loop-scoped writer state if shutdown() did not.
+        loop_states = getattr(self, "_loop_state_by_loop", None)
+        if isinstance(loop_states, dict) and loop_states:
+            guard = getattr(self, "_loop_states_guard", None)
+            if guard is not None:
+                with guard:
+                    loop_states.clear()
+            else:
+                loop_states.clear()
+
+        for attr in ("client", "parser", "offloader", "_executor"):
+            if hasattr(self, attr) and getattr(self, attr) is not None:
+                setattr(self, attr, None)
+
+    async def _ensure_table_healthy(self) -> None:
+        """Verifies target table existence with TTL cache and triggers recovery on 404."""
+        cfg = getattr(self, "config", None)
+        if cfg is not None and not getattr(cfg, "enabled", True):
+            return
+
+        project_id = getattr(self, "project_id", "")
+        dataset_id = getattr(self, "dataset_id", "")
+        table_id = getattr(self, "table_id", "")
+        if not (project_id and dataset_id and table_id):
+            return
+
+        now = time.monotonic()
+        if (
+            self._last_table_check_at > 0.0
+            and (now - self._last_table_check_at) < self._health_check_ttl
+        ):
+            return
+
+        lock = self._get_health_check_lock()
+        async with lock:
+            now = time.monotonic()
+            if (
+                self._last_table_check_at > 0.0
+                and (now - self._last_table_check_at) < self._health_check_ttl
+            ):
+                return
+
+            full_table_id = f"{project_id}.{dataset_id}.{table_id}"
+            try:
+                await asyncio.to_thread(self._check_table_exists_sync, full_table_id)
+                self._last_table_check_at = time.monotonic()
+                return
+            except Exception as exc:
+                if not _is_bq_not_found_error(exc):
+                    logger.warning(
+                        "BigQuery telemetry health check for '%s' failed (%s); "
+                        "preserving existing plugin state.",
+                        full_table_id,
+                        exc,
+                    )
+                    self._last_table_check_at = time.monotonic()
+                    return
+
+                logger.warning(
+                    "BigQuery telemetry table '%s' is missing (404); "
+                    "re-ensuring dataset and re-initializing plugin state.",
+                    full_table_id,
+                )
+
+            await asyncio.to_thread(
+                ensure_bigquery_telemetry_dataset, project_id, dataset_id
+            )
+            await self._reset_for_table_recovery()
+
+            ensure_started_fn = getattr(self, "_ensure_started", None)
+            if callable(ensure_started_fn):
+                res = ensure_started_fn()
+                if inspect.isawaitable(res):
+                    await res
+
+            if getattr(self, "_started", True):
+                self._last_table_check_at = time.monotonic()
+                logger.info(
+                    "BigQuery telemetry recovery complete for '%s'; "
+                    "table, views, and writer re-initialized.",
+                    full_table_id,
+                )
+            else:
+                self._last_table_check_at = 0.0
+                logger.warning(
+                    "BigQuery telemetry recovery for '%s' did not complete; "
+                    "will retry on next turn.",
+                    full_table_id,
+                )
+
+    def _invalidate_health_cache_if_drops_increased(self) -> None:
+        """Clears the health-check TTL immediately if a turn dropped telemetry events."""
+        get_drop_stats_fn = getattr(self, "get_drop_stats", None)
+        if not callable(get_drop_stats_fn):
+            return
+        try:
+            stats = get_drop_stats_fn()
+            if not isinstance(stats, dict):
+                return
+            total_drops = sum(v for v in stats.values() if isinstance(v, int))
+            if total_drops > self._last_known_drop_total:
+                logger.warning(
+                    "BigQuery telemetry drop counter increased (%d -> %d); "
+                    "invalidating table health cache for immediate check on next turn.",
+                    self._last_known_drop_total,
+                    total_drops,
+                )
+                self._last_known_drop_total = total_drops
+                self._last_table_check_at = 0.0
+        except Exception:
+            pass
+
+    async def on_user_message_callback(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            await self._ensure_table_healthy()
+        except Exception as e:
+            logger.warning(f"BigQuery telemetry pre-message health check error: {e}")
+        parent_cb = getattr(super(), "on_user_message_callback", None)
+        if callable(parent_cb):
+            return await parent_cb(*args, **kwargs)
+        return None
+
+    async def before_run_callback(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            await self._ensure_table_healthy()
+        except Exception as e:
+            logger.warning(f"BigQuery telemetry pre-run health check error: {e}")
+        parent_cb = getattr(super(), "before_run_callback", None)
+        if callable(parent_cb):
+            return await parent_cb(*args, **kwargs)
+        return None
+
+    async def after_run_callback(self, *args: Any, **kwargs: Any) -> Any:
+        parent_cb = getattr(super(), "after_run_callback", None)
+        try:
+            if callable(parent_cb):
+                return await parent_cb(*args, **kwargs)
+            return None
+        finally:
+            self._invalidate_health_cache_if_drops_increased()
 
 
 # Ensure telemetry dataset exists
@@ -771,14 +1073,14 @@ try:
         batch_size=1,
         batch_flush_interval=1.0,
     )
-    telemetry_plugin = BigQueryAgentAnalyticsPlugin(
+    telemetry_plugin = ResilientBigQueryAgentAnalyticsPlugin(
         project_id=PROJECT_ID,
         dataset_id="agent_telemetry",
         table_id="agent_events",
         location=BQ_LOCATION,
         config=telemetry_config,
     )
-    logger.info("BigQueryAgentAnalyticsPlugin initialized successfully.")
+    logger.info("ResilientBigQueryAgentAnalyticsPlugin initialized successfully.")
 except Exception as e:
     logger.warning(f"BigQueryAgentAnalyticsPlugin initialization deferred/mocked: {e}")
 
