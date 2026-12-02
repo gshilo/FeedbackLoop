@@ -26,14 +26,14 @@ output "bq_gemini_connection_id" {
   value       = google_bigquery_connection.gemini.id
 }
 
-output "secret_manager_github_deploy_key" {
-  description = "Secret Manager secret name for GitHub SSH Deploy Key."
-  value       = google_secret_manager_secret.github_deploy_key.name
+output "okf_github_repo" {
+  description = "Configured GitHub repository for Open Knowledge Format (OKF) context sync."
+  value       = var.okf_github_repo
 }
 
-output "secret_manager_gemini_api_key" {
-  description = "Secret Manager secret name for Gemini API Key."
-  value       = google_secret_manager_secret.gemini_api_key.name
+output "secret_manager_github_deploy_key" {
+  description = "Pre-existing Secret Manager secret name for GitHub SSH Deploy Key."
+  value       = data.google_secret_manager_secret.github_deploy_key.name
 }
 
 output "artifact_registry_repository" {

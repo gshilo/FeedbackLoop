@@ -105,16 +105,16 @@ class TestWriteCustomerRatingToBigQuery:
                 rating=4,
                 description="Fast resolution with clear instructions.",
                 timestamp="2026-11-22T03:15:30-05:00",
-                project_id="experthub-510907",
+                project_id="test-project-id",
             )
 
         assert res["status"] == "success"
         assert res["destination"] == "bigquery"
-        assert res["table"] == "experthub-510907.demo.customer_ratings"
+        assert res["table"] == "test-project-id.demo.customer_ratings"
 
         mock_client.insert_rows_json.assert_called_once()
         table_ref, rows = mock_client.insert_rows_json.call_args.args
-        assert table_ref == "experthub-510907.demo.customer_ratings"
+        assert table_ref == "test-project-id.demo.customer_ratings"
         assert len(rows) == 1
         row = rows[0]
         assert row == {
@@ -138,7 +138,7 @@ class TestWriteCustomerRatingToBigQuery:
                 rating=9,
                 description="Too high",
                 timestamp="2026-11-22T08:00:00Z",
-                project_id="experthub-510907",
+                project_id="test-project-id",
             )
             res_low = customer_agent_mod.write_customer_rating_to_bigquery(
                 customer_id=2,
@@ -146,7 +146,7 @@ class TestWriteCustomerRatingToBigQuery:
                 rating=0,
                 description="Too low",
                 timestamp="2026-11-22T08:00:00Z",
-                project_id="experthub-510907",
+                project_id="test-project-id",
             )
 
         assert res_high["status"] == "success"
@@ -167,12 +167,12 @@ class TestWriteCustomerRatingToBigQuery:
                 rating=3,
                 description="Average support.",
                 timestamp="2026-11-22T08:15:30Z",
-                project_id="experthub-510907",
+                project_id="test-project-id",
             )
 
         assert res["status"] == "error"
         assert res["destination"] == "bigquery"
-        assert res["table"] == "experthub-510907.demo.customer_ratings"
+        assert res["table"] == "test-project-id.demo.customer_ratings"
         assert res["errors"] == bq_errors
         assert res.get("user_message")
         assert "bad row" not in res["user_message"]
@@ -190,7 +190,7 @@ class TestWriteCustomerRatingToBigQuery:
                 rating=5,
                 description="Great support.",
                 timestamp="2026-11-22T08:15:30Z",
-                project_id="experthub-510907",
+                project_id="test-project-id",
             )
 
         assert res["status"] == "error"

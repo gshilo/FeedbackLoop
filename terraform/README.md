@@ -23,7 +23,7 @@ flowchart TD
         end
 
         subgraph Storage_Config["Storage & Secrets"]
-            SecMgr["Cloud Secret Manager<br/>(github-deploy-key, gemini-api-key)"]
+            SecMgr["Cloud Secret Manager<br/>(github-deploy-key)"]
             AR["Artifact Registry<br/>(cloud-run-source-deploy)"]
         end
 
@@ -76,10 +76,9 @@ flowchart TD
    - Application SA (`local.sa_roles`): `roles/secretmanager.secretAccessor`, `roles/aiplatform.user`, `roles/serviceusage.serviceUsageConsumer`, `roles/run.invoker`, `roles/storage.admin`, `roles/artifactregistry.writer`, `roles/logging.logWriter`, `roles/cloudbuild.builds.builder` (no direct BigQuery roles — frontend delegates all BigQuery access to Vertex AI Agent Engine).
    - Reasoning Engine Service Agent (`local.reasoning_engine_roles`): `roles/aiplatform.user`, `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/secretmanager.secretAccessor`, `roles/storage.objectAdmin`, `roles/serviceusage.serviceUsageConsumer`, `roles/cloudtrace.agent`, `roles/logging.logWriter`.
    - BigQuery `us.gemini` Connection SA: `roles/aiplatform.user`.
-3. **Secret Manager (`google_secret_manager_secret`, `google_secret_manager_secret_version`):**
-   - `github-deploy-key` (customizable via `github_deploy_key_secret_name`): Stores the GitHub SSH deploy key for Open Knowledge Format (OKF) dynamic context sync. Optionally populated when `github_deploy_key` is provided via `TF_VAR_github_deploy_key`.
-   - `gemini-api-key` (customizable via `gemini_api_key_secret_name`): Stores the Gemini API key fallback. Optionally populated when `gemini_api_key` is provided via `TF_VAR_gemini_api_key`.
-   - Secret access IAM policy bindings for the application service account.
+3. **Secret Manager (`data.google_secret_manager_secret`, `google_secret_manager_secret_iam_member`):**
+   - Looks up the **pre-existing** `github-deploy-key` secret (customizable via `github_deploy_key_secret_name`) storing the GitHub SSH deploy key for Open Knowledge Format (OKF) dynamic context sync. Terraform does **not** create the secret or upload secret versions.
+   - Grants `roles/secretmanager.secretAccessor` on the secret to the application service account and (when enabled) the Reasoning Engine service agent.
 4. **BigQuery Engine (`google_bigquery_dataset`, `google_bigquery_table`, `google_bigquery_connection`):**
    - Dataset `agent_telemetry`: Populated by ADK 2.0 `BigQueryAgentAnalyticsPlugin` with token counts, latencies, and tool calls.
    - Dataset `demo`: Dedicated dataset for application data.
@@ -91,7 +90,7 @@ flowchart TD
    - Automated Cloud Build trigger (`build_frontend_image`) for compiling and pushing the frontend image, with `BUILD_REVISION_HASH` injected into Cloud Run to force a fresh revision on rebuilds.
    - Automated deployment provisioners (`deploy_vertex_agents`) for registering `customer_service_agent`, `customer_agent`, and `auditor_agent` to Vertex AI Agent Engine.
 7. **Cloud Run Frontend (`google_cloud_run_v2_service`):**
-   - Serverless runtime serving the Flask web application, Server-Sent Events (SSE) streaming engine, and analytics dashboard with always-allocated CPU (`cpu_idle = false`), Vertex AI environment variables (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_LOCATION=global`, `VERTEX_AI_LOCATION=global`), startup probe, and optional opt-in IAP (`enable_iap`, `iap_members`).
+   - Serverless runtime serving the Flask web application, Server-Sent Events (SSE) streaming engine, and analytics dashboard with always-allocated CPU (`cpu_idle = false`), Vertex AI environment variables (`GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_LOCATION=global`, `VERTEX_AI_LOCATION=global`), OKF repository configuration (`OKF_GITHUB_REPO`, `GITHUB_DEPLOY_KEY_SECRET_NAME`), startup probe, and optional opt-in IAP (`enable_iap`, `iap_members`).
 
 ---
 
@@ -122,24 +121,31 @@ terraform/
 - Python 3 (`python3` with `venv`) available locally for Vertex AI Agent Engine deployment scripts.
 - Billing enabled on `<YOUR_PROJECT_ID>`.
 
-### Populating Secrets on a Brand-New Project
-Pass secret values via `TF_VAR_*` environment variables (recommended — never commit secrets to `terraform.tfvars`):
-```bash
-export TF_VAR_github_deploy_key="$(cat ~/.ssh/experthub_deploy_key)"
-export TF_VAR_gemini_api_key="your-gemini-api-key"
-```
-Alternatively, pass `--github-deploy-key-file` / `--gemini-api-key` to `./deploy_terraform.sh`, or add versions directly to Secret Manager after provisioning:
-```bash
-gcloud secrets versions add github-deploy-key --data-file=/path/to/deploy_key --project=<YOUR_PROJECT_ID>
-printf '%s' "your-gemini-api-key" | gcloud secrets versions add gemini-api-key --data-file=- --project=<YOUR_PROJECT_ID>
-```
+### Pre-Creating the OKF GitHub Repository & Secret Manager Deploy Key
+Before running Terraform, you must prepare two prerequisites:
+1. **OKF GitHub Repository**: Create (or reuse) a GitHub repository containing both `main` and `new_version` branches, and add your SSH deploy key with write access under the repository's Deploy Keys settings.
+2. **Secret Manager Secret**: Pre-create the Secret Manager secret (default name `github-deploy-key`) and upload an enabled version containing the SSH private deploy key. Terraform does not create secrets or upload key material:
+   ```bash
+   gcloud secrets create github-deploy-key \
+     --replication-policy="automatic" \
+     --project=<YOUR_PROJECT_ID>
+
+   gcloud secrets versions add github-deploy-key \
+     --data-file=/path/to/id_ed25519 \
+     --project=<YOUR_PROJECT_ID>
+   ```
+   *(If you use a custom secret name, pass `--github-deploy-key-secret <SECRET_NAME>` to `./deploy_terraform.sh` or set `github_deploy_key_secret_name` in `terraform.tfvars`.)*
 
 ### Automated Deployment Script (Recommended)
 From the repository root, run `./deploy_terraform.sh`:
 ```bash
-./deploy_terraform.sh --project <YOUR_PROJECT_ID> --build-image --deploy-agents
+./deploy_terraform.sh \
+  --project <YOUR_PROJECT_ID> \
+  --okf-repo <OWNER/REPO> \
+  --build-image \
+  --deploy-agents
 ```
-The script validates prerequisites, selects a per-project Terraform workspace, imports any pre-existing resources, builds the frontend image, deploys the three Vertex AI agents, and synchronizes their Agent Engine IDs into Cloud Run.
+The script validates prerequisites (including verifying that the Secret Manager secret exists and has an enabled version), selects a per-project Terraform workspace, imports any pre-existing resources, builds the frontend image, deploys the three Vertex AI agents, and synchronizes their Agent Engine IDs into Cloud Run.
 
 ### Manual Terraform Execution
 Alternatively, copy `terraform.tfvars.example` to `terraform.tfvars` from within the `terraform/` directory:
@@ -147,13 +153,13 @@ Alternatively, copy `terraform.tfvars.example` to `terraform.tfvars` from within
 cp terraform.tfvars.example terraform.tfvars
 terraform init
 terraform workspace select -or-create <YOUR_PROJECT_ID>
-terraform plan -var="project_id=<YOUR_PROJECT_ID>"
-terraform apply -var="project_id=<YOUR_PROJECT_ID>"
+terraform plan -var="project_id=<YOUR_PROJECT_ID>" -var="okf_github_repo=<OWNER/REPO>"
+terraform apply -var="project_id=<YOUR_PROJECT_ID>" -var="okf_github_repo=<OWNER/REPO>"
 ```
 
 To run non-interactively in automated CI/CD pipelines:
 ```bash
-terraform apply -auto-approve -var="project_id=<YOUR_PROJECT_ID>"
+terraform apply -auto-approve -var="project_id=<YOUR_PROJECT_ID>" -var="okf_github_repo=<OWNER/REPO>"
 ```
 
 ---
@@ -165,12 +171,10 @@ Variables can be customized in `terraform.tfvars`, via `TF_VAR_<name>` environme
 | Variable | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `project_id` | `string` | *(required)* | GCP Project ID. |
+| `okf_github_repo` | `string` | *(required)* | GitHub repository for OKF context sync (`owner/repo` or full GitHub SSH/HTTPS URL). Must already exist with `main` and `new_version` branches. |
 | `region` | `string` | `"us-central1"` | GCP Region for Cloud Run, Artifact Registry, and Vertex AI. |
 | `bq_location` | `string` | `"US"` | BigQuery dataset and connection location (`US` multi-region or regional). |
-| `github_deploy_key_secret_name` | `string` | `"github-deploy-key"` | Secret Manager secret name for the GitHub SSH deploy key. |
-| `github_deploy_key` | `string` (sensitive) | `""` | GitHub SSH private deploy key value. Populates a secret version when non-empty. |
-| `gemini_api_key_secret_name` | `string` | `"gemini-api-key"` | Secret Manager secret name for the Gemini API key. |
-| `gemini_api_key` | `string` (sensitive) | `""` | Gemini API key fallback value. Populates a secret version when non-empty. |
+| `github_deploy_key_secret_name` | `string` | `"github-deploy-key"` | Name of the pre-created Secret Manager secret storing the GitHub SSH deploy key. |
 | `use_existing_service_account` | `bool` | `true` | Use Compute Engine default SA instead of creating a new SA. |
 | `existing_service_account_email` | `string` | `""` *(auto-resolves `<number>-compute@...`)* | Email of existing service account. |
 | `service_account_id` | `string` | `"experthub-app-sa"` | Service account ID to create when `use_existing_service_account = false`. |
@@ -222,9 +226,9 @@ bq_gemini_connection_id = "projects/<PROJECT_ID>/locations/US/connections/gemini
 customer_ratings_table = "demo.customer_ratings"
 frontend_service_name = "experthub-frontend"
 frontend_url = "https://experthub-frontend-<hash>-uc.a.run.app"
+okf_github_repo = "<OWNER/REPO>"
 project_id = "<YOUR_PROJECT_ID>"
 region = "us-central1"
-secret_manager_gemini_api_key = "projects/<PROJECT_NUMBER>/secrets/gemini-api-key"
 secret_manager_github_deploy_key = "projects/<PROJECT_NUMBER>/secrets/github-deploy-key"
 service_account_email = "<PROJECT_NUMBER>-compute@developer.gserviceaccount.com"
 vertex_ai_agent_ids = {

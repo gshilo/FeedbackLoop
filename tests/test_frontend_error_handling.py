@@ -61,7 +61,7 @@ class TestFrontendErrorSurfacing(unittest.TestCase):
         fake_engine = MagicMock()
         fake_engine.stream_query.side_effect = RuntimeError(self.RAW_SECRET_ERROR)
 
-        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "8810413336526061568"), \
+        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "2222222222222222222"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             with self.assertRaises(RuntimeError):
                 frontend_app._initiate_customer_persona_via_agent("cust-sess-1", "cust_1")
@@ -72,7 +72,7 @@ class TestFrontendErrorSurfacing(unittest.TestCase):
         fake_engine = MagicMock()
         fake_engine.stream_query.side_effect = RuntimeError(self.RAW_SECRET_ERROR)
 
-        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "8810413336526061568"), \
+        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "2222222222222222222"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             with self.assertRaises(RuntimeError):
                 frontend_app._execute_customer_turn(
@@ -89,7 +89,7 @@ class TestFrontendErrorSurfacing(unittest.TestCase):
         fake_engine = MagicMock()
         fake_engine.stream_query.side_effect = RuntimeError(self.RAW_SECRET_ERROR)
 
-        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "8810413336526061568"), \
+        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "2222222222222222222"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             with self.assertRaises(RuntimeError):
                 frontend_app._evaluate_and_persist_customer_rating(
@@ -290,7 +290,7 @@ class TestFrontendErrorSurfacing(unittest.TestCase):
         import frontend.app as frontend_app
 
         client = frontend_app.app.test_client()
-        with patch.object(frontend_app, "CUSTOMER_SERVICE_AGENT_ID", "2556039354015285248"), \
+        with patch.object(frontend_app, "CUSTOMER_SERVICE_AGENT_ID", "1111111111111111111"), \
              patch.object(frontend_app, "_call_customer_service_instructions_via_agent", side_effect=RuntimeError(self.RAW_SECRET_ERROR)):
             r_inst = client.get("/api/agent/instructions")
         self.assertEqual(r_inst.status_code, 503)
@@ -304,6 +304,35 @@ class TestFrontendErrorSurfacing(unittest.TestCase):
         self.assertEqual(r_q.status_code, 500)
         self.assertEqual(r_q.get_json()["status"], "ERROR")
         self.assertNotIn("RuntimeError", r_q.get_json()["error"])
+
+    def test_index_renders_configured_okf_repo_and_deploy_key_secret(self):
+        import frontend.app as frontend_app
+
+        captured = {}
+
+        def fake_render(template_name, **kwargs):
+            captured["template"] = template_name
+            captured["kwargs"] = kwargs
+            return "ok"
+
+        with patch.dict(
+            os.environ,
+            {
+                "OKF_GITHUB_REPO": "https://github.com/example-org/example-okf-repo.git",
+                "GITHUB_DEPLOY_KEY_SECRET_NAME": "custom-deploy-key",
+            },
+        ), patch.object(frontend_app, "ensure_prewarm_pool"), \
+             patch.object(frontend_app, "render_template", side_effect=fake_render):
+            frontend_app.index()
+
+        self.assertEqual(captured["template"], "index.html")
+        self.assertEqual(captured["kwargs"]["okf_github_repo"], "example-org/example-okf-repo")
+        self.assertEqual(captured["kwargs"]["github_deploy_key_secret_name"], "custom-deploy-key")
+
+        html = FRONTEND_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn("okf_github_repo", html)
+        self.assertIn("github_deploy_key_secret_name", html)
+        self.assertIn("https://github.com/${encodeURI(effectiveRepo)}/settings/keys/new", html)
 
 
 if __name__ == "__main__":

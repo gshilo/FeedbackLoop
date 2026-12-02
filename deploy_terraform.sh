@@ -20,27 +20,31 @@ REGION=""
 BQ_LOCATION=""
 ARTIFACT_REPO=""
 SERVICE_NAME=""
-GITHUB_DEPLOY_KEY_FILE=""
-GEMINI_API_KEY=""
+OKF_REPO_ARG=""
+GITHUB_DEPLOY_KEY_SECRET_ARG=""
 
 print_usage() {
     cat <<'EOF'
-Usage: ./deploy_terraform.sh [OPTIONS]
+Usage: ./deploy_terraform.sh --okf-repo <owner/repo|url> [OPTIONS]
+
+Required:
+      --okf-repo REPO                   GitHub repository for OKF context sync ('owner/repo' or full GitHub SSH/HTTPS URL;
+                                        defaults to OKF_GITHUB_REPO env var or terraform.tfvars; must have 'main' & 'new_version' branches)
 
 Options:
-  -p, --project ID                  Google Cloud Project ID (defaults to GOOGLE_CLOUD_PROJECT, terraform.tfvars, or gcloud config)
-      --region REGION               GCP region for Cloud Run, Artifact Registry, and Vertex AI (default: us-central1)
-      --bq-location LOCATION        BigQuery dataset & connection location (default: US)
-      --artifact-repo REPO          Artifact Registry Docker repository ID (default: cloud-run-source-deploy)
-      --service-name NAME           Cloud Run frontend service name (default: experthub-frontend)
-      --github-deploy-key-file PATH Path to SSH private key file for GitHub OKF deploy key (passed via TF_VAR_github_deploy_key)
-      --gemini-api-key KEY          Optional Gemini API key (passed via TF_VAR_gemini_api_key; never written to terraform.tfvars)
-  -y, --auto-approve                Automatically approve and apply Terraform changes
-      --build-image                 Build frontend container using Cloud Build before deploying
-      --deploy-agents               Run Vertex AI Agent Engine deploy scripts (enabled by default)
-      --skip-agents                 Skip Vertex AI Agent Engine deploy scripts
-      --plan-only                   Run 'terraform plan' and exit
-  -h, --help                        Show this help message
+  -p, --project ID                      Google Cloud Project ID (defaults to GOOGLE_CLOUD_PROJECT, terraform.tfvars, or gcloud config)
+      --region REGION                   GCP region for Cloud Run, Artifact Registry, and Vertex AI (default: us-central1)
+      --bq-location LOCATION            BigQuery dataset & connection location (default: US)
+      --artifact-repo REPO              Artifact Registry Docker repository ID (default: cloud-run-source-deploy)
+      --service-name NAME               Cloud Run frontend service name (default: experthub-frontend)
+      --github-deploy-key-secret NAME   Pre-existing Secret Manager secret name for GitHub SSH deploy key
+                                        (defaults to GITHUB_DEPLOY_KEY_SECRET_NAME env var or 'github-deploy-key')
+  -y, --auto-approve                    Automatically approve and apply Terraform changes
+      --build-image                     Build frontend container using Cloud Build before deploying
+      --deploy-agents                   Run Vertex AI Agent Engine deploy scripts (enabled by default)
+      --skip-agents                     Skip Vertex AI Agent Engine deploy scripts
+      --plan-only                       Run 'terraform plan' and exit
+  -h, --help                            Show this help message
 EOF
 }
 
@@ -106,24 +110,24 @@ while [[ $# -gt 0 ]]; do
             require_arg "--service-name" "${SERVICE_NAME}"
             shift
             ;;
-        --github-deploy-key-file)
+        --okf-repo)
             require_arg "$1" "${2:-}"
-            GITHUB_DEPLOY_KEY_FILE="$2"
+            OKF_REPO_ARG="$2"
             shift 2
             ;;
-        --github-deploy-key-file=*)
-            GITHUB_DEPLOY_KEY_FILE="${1#*=}"
-            require_arg "--github-deploy-key-file" "${GITHUB_DEPLOY_KEY_FILE}"
+        --okf-repo=*)
+            OKF_REPO_ARG="${1#*=}"
+            require_arg "--okf-repo" "${OKF_REPO_ARG}"
             shift
             ;;
-        --gemini-api-key)
+        --github-deploy-key-secret)
             require_arg "$1" "${2:-}"
-            GEMINI_API_KEY="$2"
+            GITHUB_DEPLOY_KEY_SECRET_ARG="$2"
             shift 2
             ;;
-        --gemini-api-key=*)
-            GEMINI_API_KEY="${1#*=}"
-            require_arg "--gemini-api-key" "${GEMINI_API_KEY}"
+        --github-deploy-key-secret=*)
+            GITHUB_DEPLOY_KEY_SECRET_ARG="${1#*=}"
+            require_arg "--github-deploy-key-secret" "${GITHUB_DEPLOY_KEY_SECRET_ARG}"
             shift
             ;;
         -y|--auto-approve)
@@ -239,37 +243,60 @@ ARTIFACT_REPO="${ARTIFACT_REPO:-cloud-run-source-deploy}"
 SERVICE_NAME="${SERVICE_NAME:-${TF_VAR_service_name:-$(read_tfvar "service_name")}}"
 SERVICE_NAME="${SERVICE_NAME:-experthub-frontend}"
 
-GITHUB_DEPLOY_KEY_SECRET_NAME="${TF_VAR_github_deploy_key_secret_name:-$(read_tfvar "github_deploy_key_secret_name")}"
-GITHUB_DEPLOY_KEY_SECRET_NAME="${GITHUB_DEPLOY_KEY_SECRET_NAME:-github-deploy-key}"
-
-GEMINI_API_KEY_SECRET_NAME="${TF_VAR_gemini_api_key_secret_name:-$(read_tfvar "gemini_api_key_secret_name")}"
-GEMINI_API_KEY_SECRET_NAME="${GEMINI_API_KEY_SECRET_NAME:-gemini-api-key}"
-
-# Export sensitive values via TF_VAR_* environment variables only (never written to terraform.tfvars)
-if [[ -n "${GITHUB_DEPLOY_KEY_FILE}" ]]; then
-    if [[ ! -f "${GITHUB_DEPLOY_KEY_FILE}" || ! -r "${GITHUB_DEPLOY_KEY_FILE}" ]]; then
-        echo "Error: GitHub deploy key file '${GITHUB_DEPLOY_KEY_FILE}' does not exist or is not readable." >&2
-        exit 1
-    fi
-    IFS= read -r -d '' TF_VAR_github_deploy_key < "${GITHUB_DEPLOY_KEY_FILE}" || true
-    if [[ -z "${TF_VAR_github_deploy_key}" ]]; then
-        echo "Error: GitHub deploy key file '${GITHUB_DEPLOY_KEY_FILE}' is empty." >&2
-        exit 1
-    fi
-    export TF_VAR_github_deploy_key
-    echo "[OK] Loaded GitHub deploy key from '${GITHUB_DEPLOY_KEY_FILE}' into TF_VAR_github_deploy_key"
+OKF_GITHUB_REPO_RESOLVED="${OKF_REPO_ARG:-${OKF_GITHUB_REPO:-${TF_VAR_okf_github_repo:-$(read_tfvar "okf_github_repo")}}}"
+if [[ -z "${OKF_GITHUB_REPO_RESOLVED}" ]]; then
+    echo "Error: Missing required OKF GitHub repository." >&2
+    echo "Specify '--okf-repo <owner/repo|url>', export OKF_GITHUB_REPO, or set 'okf_github_repo' in terraform/terraform.tfvars." >&2
+    echo "Note: The repository must already exist with 'main' and 'new_version' branches." >&2
+    echo "" >&2
+    print_usage >&2
+    exit 1
 fi
 
-if [[ -n "${GEMINI_API_KEY}" ]]; then
-    export TF_VAR_gemini_api_key="${GEMINI_API_KEY}"
-    echo "[OK] Loaded Gemini API key into TF_VAR_gemini_api_key"
-fi
+GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED="${GITHUB_DEPLOY_KEY_SECRET_ARG:-${GITHUB_DEPLOY_KEY_SECRET_NAME:-${TF_VAR_github_deploy_key_secret_name:-$(read_tfvar "github_deploy_key_secret_name")}}}"
+GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED="${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED:-github-deploy-key}"
+
+export TF_VAR_okf_github_repo="${OKF_GITHUB_REPO_RESOLVED}"
+export TF_VAR_github_deploy_key_secret_name="${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}"
 
 echo "[OK] Active GCP Project: ${ACTIVE_PROJECT}"
 echo "[OK] Region:             ${REGION}"
 echo "[OK] BigQuery Location:  ${BQ_LOCATION}"
 echo "[OK] Artifact Repo:      ${ARTIFACT_REPO}"
 echo "[OK] Cloud Run Service:  ${SERVICE_NAME}"
+echo "[OK] OKF GitHub Repo:    ${OKF_GITHUB_REPO_RESOLVED}"
+echo "[OK] Deploy Key Secret:  ${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}"
+
+# 2b. Preflight check: verify pre-existing Secret Manager secret & enabled version
+if ! gcloud secrets describe "${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}" --project="${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1; then
+    echo "Error: Secret Manager secret '${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}' was not found in project '${ACTIVE_PROJECT}'." >&2
+    echo "Terraform does not create secrets or upload key material. Pre-create the secret and add an enabled version first:" >&2
+    echo "" >&2
+    echo "  gcloud secrets create ${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED} \\" >&2
+    echo "    --replication-policy=\"automatic\" \\" >&2
+    echo "    --project=${ACTIVE_PROJECT}" >&2
+    echo "  gcloud secrets versions add ${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED} \\" >&2
+    echo "    --data-file=/path/to/id_ed25519 \\" >&2
+    echo "    --project=${ACTIVE_PROJECT}" >&2
+    exit 1
+fi
+
+ENABLED_SECRET_VERSION="$(gcloud secrets versions list "${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}" \
+    --project="${ACTIVE_PROJECT}" \
+    --filter="state=ENABLED" \
+    --limit=1 \
+    --format="value(name)" \
+    --quiet </dev/null 2>/dev/null || echo "")"
+if [[ -z "${ENABLED_SECRET_VERSION}" ]]; then
+    echo "Error: Secret Manager secret '${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}' in project '${ACTIVE_PROJECT}' has no enabled version." >&2
+    echo "Add an enabled version with your GitHub SSH deploy key before deploying:" >&2
+    echo "" >&2
+    echo "  gcloud secrets versions add ${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED} \\" >&2
+    echo "    --data-file=/path/to/id_ed25519 \\" >&2
+    echo "    --project=${ACTIVE_PROJECT}" >&2
+    exit 1
+fi
+echo "[OK] Secret Manager secret '${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}' verified (enabled version present)"
 
 export GOOGLE_CLOUD_PROJECT="${ACTIVE_PROJECT}"
 gcloud config set project "${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1 || true
@@ -280,12 +307,13 @@ if [[ ! -f "${TFVARS_FILE}" ]]; then
     echo "--> Creating ${TFVARS_FILE} with non-secret deployment settings..."
     cat > "${TFVARS_FILE}" <<EOF
 # Generated by deploy_terraform.sh (non-secret deployment settings only)
-# Pass secrets via --github-deploy-key-file / --gemini-api-key or TF_VAR_* env vars.
-project_id    = "${ACTIVE_PROJECT}"
-region        = "${REGION}"
-bq_location   = "${BQ_LOCATION}"
-artifact_repo = "${ARTIFACT_REPO}"
-service_name  = "${SERVICE_NAME}"
+project_id                    = "${ACTIVE_PROJECT}"
+okf_github_repo               = "${OKF_GITHUB_REPO_RESOLVED}"
+region                        = "${REGION}"
+bq_location                   = "${BQ_LOCATION}"
+artifact_repo                 = "${ARTIFACT_REPO}"
+service_name                  = "${SERVICE_NAME}"
+github_deploy_key_secret_name = "${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}"
 EOF
 else
     echo "[OK] Using existing ${TFVARS_FILE} (preserving user customizations; CLI overrides passed via -var)"
@@ -293,10 +321,12 @@ fi
 
 BASE_TF_VARS=(
     "-var=project_id=${ACTIVE_PROJECT}"
+    "-var=okf_github_repo=${OKF_GITHUB_REPO_RESOLVED}"
     "-var=region=${REGION}"
     "-var=bq_location=${BQ_LOCATION}"
     "-var=artifact_repo=${ARTIFACT_REPO}"
     "-var=service_name=${SERVICE_NAME}"
+    "-var=github_deploy_key_secret_name=${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}"
 )
 
 # 3. Initialize Terraform & isolate state per project via workspace
@@ -360,19 +390,6 @@ fi
 if ! state_has "google_artifact_registry_repository.frontend_repo"; then
     if gcloud artifacts repositories describe "${ARTIFACT_REPO}" --location="${REGION}" --project="${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1; then
         import_if_missing "google_artifact_registry_repository.frontend_repo" "projects/${ACTIVE_PROJECT}/locations/${REGION}/repositories/${ARTIFACT_REPO}"
-    fi
-fi
-
-# Secret Manager secrets
-if ! state_has "google_secret_manager_secret.github_deploy_key"; then
-    if gcloud secrets describe "${GITHUB_DEPLOY_KEY_SECRET_NAME}" --project="${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1; then
-        import_if_missing "google_secret_manager_secret.github_deploy_key" "projects/${ACTIVE_PROJECT}/secrets/${GITHUB_DEPLOY_KEY_SECRET_NAME}"
-    fi
-fi
-
-if ! state_has "google_secret_manager_secret.gemini_api_key"; then
-    if gcloud secrets describe "${GEMINI_API_KEY_SECRET_NAME}" --project="${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1; then
-        import_if_missing "google_secret_manager_secret.gemini_api_key" "projects/${ACTIVE_PROJECT}/secrets/${GEMINI_API_KEY_SECRET_NAME}"
     fi
 fi
 
@@ -520,19 +537,7 @@ if [[ "${DEPLOY_AGENTS}" == "true" ]] && [[ -z "${PRE_CS_ID}" || -z "${PRE_CUST_
     fi
 fi
 
-# 6. Post-deploy verification & guidance
-has_secret_version() {
-    local secret_name="$1"
-    local versions
-    versions="$(gcloud secrets versions list "${secret_name}" \
-        --project="${ACTIVE_PROJECT}" \
-        --filter="state=ENABLED" \
-        --limit=1 \
-        --format="value(name)" \
-        --quiet </dev/null 2>/dev/null || echo "")"
-    [[ -n "${versions}" ]]
-}
-
+# 6. Post-deploy verification
 echo ""
 echo "========================================================================"
 echo " Deployment Successfully Completed!"
@@ -542,27 +547,4 @@ echo "Public Cloud Run Frontend URL: ${FRONTEND_URL}"
 echo ""
 echo "Verify application health:"
 echo "  curl -s ${FRONTEND_URL}/health"
-
-if [[ -z "${TF_VAR_github_deploy_key:-}" ]] && ! has_secret_version "${GITHUB_DEPLOY_KEY_SECRET_NAME}"; then
-    echo ""
-    echo "[ACTION REQUIRED] Secret '${GITHUB_DEPLOY_KEY_SECRET_NAME}' has no enabled version."
-    echo "  GitHub OKF sync (Auditor Agent) and demo reset require an SSH deploy key with write access."
-    echo "  Add a secret version with:"
-    echo "    gcloud secrets versions add ${GITHUB_DEPLOY_KEY_SECRET_NAME} \\"
-    echo "      --data-file=/path/to/id_ed25519 \\"
-    echo "      --project=${ACTIVE_PROJECT}"
-    echo "  Or re-run:"
-    echo "    ./deploy_terraform.sh --project ${ACTIVE_PROJECT} --github-deploy-key-file /path/to/id_ed25519"
-fi
-
-if [[ -z "${TF_VAR_gemini_api_key:-}" ]] && ! has_secret_version "${GEMINI_API_KEY_SECRET_NAME}"; then
-    echo ""
-    echo "[NOTE] Secret '${GEMINI_API_KEY_SECRET_NAME}' has no enabled version."
-    echo "  Vertex AI is enabled by default; if you need Gemini API key fallback, add a version with:"
-    echo "    printf '%s' 'YOUR_GEMINI_API_KEY' | gcloud secrets versions add ${GEMINI_API_KEY_SECRET_NAME} \\"
-    echo "      --data-file=- \\"
-    echo "      --project=${ACTIVE_PROJECT}"
-    echo "  Or re-run:"
-    echo "    ./deploy_terraform.sh --project ${ACTIVE_PROJECT} --gemini-api-key 'YOUR_GEMINI_API_KEY'"
-fi
 echo "========================================================================"

@@ -45,45 +45,49 @@ def _resolve_project_id() -> str:
     return ""
 
 
+_GITHUB_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _normalize_optional_github_repo(raw: Optional[str]) -> str:
+    """Normalizes 'owner/repo' or a GitHub SSH/HTTPS URL to 'owner/repo', or returns '' if unset/invalid."""
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    cleaned = value.rstrip("/")
+    ssh_match = re.match(r"^(?:ssh://)?git@github\.com[:/](.+)$", cleaned, flags=re.IGNORECASE)
+    https_match = re.match(r"^https?://(?:www\.)?github\.com/(.+)$", cleaned, flags=re.IGNORECASE)
+    if ssh_match:
+        cleaned = ssh_match.group(1)
+    elif https_match:
+        cleaned = https_match.group(1)
+    elif "://" in cleaned or "@" in cleaned:
+        logger.warning(f"Ignoring invalid OKF_GITHUB_REPO value: {raw!r}")
+        return ""
+    cleaned = cleaned.rstrip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    cleaned = cleaned.rstrip("/")
+    parts = cleaned.split("/")
+    if (
+        len(parts) != 2
+        or not all(parts)
+        or any(p in (".", "..") or not _GITHUB_REPO_SEGMENT_RE.match(p) for p in parts)
+    ):
+        logger.warning(f"Ignoring invalid OKF_GITHUB_REPO value: {raw!r}")
+        return ""
+    return f"{parts[0]}/{parts[1]}"
+
+
 PROJECT_ID = _resolve_project_id()
 GCP_REGION = os.environ.get("GCP_REGION", "us-central1").strip()
 CUSTOMER_SERVICE_AGENT_ID = os.environ.get("CUSTOMER_SERVICE_AGENT_ID", "").strip()
 CUSTOMER_AGENT_ID = os.environ.get("CUSTOMER_AGENT_ID", "").strip()
 AUDITOR_AGENT_ID = os.environ.get("AUDITOR_AGENT_ID", "").strip()
-
-
-def ensure_gemini_api_key(project_id: str = PROJECT_ID) -> Optional[str]:
-    """Ensures GEMINI_API_KEY / GOOGLE_API_KEY is retrieved directly from Secret Manager.
-
-    The API key is dynamically fetched from Google Cloud Secret Manager at runtime
-    and is never stored in static files or client-side assets.
-    """
-    existing_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if existing_key and not existing_key.startswith("PLACEHOLDER"):
-        return existing_key
-
-    try:
-        from google.cloud import secretmanager
-        client = secretmanager.SecretManagerServiceClient()
-        for sname in ("gemini-api-key", "google-api-key"):
-            try:
-                name = f"projects/{project_id}/secrets/{sname}/versions/latest"
-                response = client.access_secret_version(request={"name": name})
-                val = response.payload.data.decode("UTF-8").strip()
-                if val and not val.startswith("PLACEHOLDER"):
-                    os.environ["GEMINI_API_KEY"] = val
-                    os.environ["GOOGLE_API_KEY"] = val
-                    logger.info(f"Loaded Gemini API key directly from Secret Manager '{sname}' (not from static files).")
-                    return val
-            except Exception:
-                continue
-    except Exception as e:
-        logger.warning(f"Could not load Gemini API key from Secret Manager: {e}")
-
-    return None
-
-
-ensure_gemini_api_key(PROJECT_ID)
+OKF_GITHUB_REPO = _normalize_optional_github_repo(os.environ.get("OKF_GITHUB_REPO"))
+GITHUB_DEPLOY_KEY_SECRET_NAME = (
+    os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "github-deploy-key").strip()
+    or "github-deploy-key"
+)
 
 # =====================================================================
 # User-Friendly Error Formatting & Agent Payload Error Detection
@@ -1744,7 +1748,17 @@ class SimulationSession:
 def index():
     """Serves the web dashboard and ensures pre-warmed conversation pool is topped up."""
     ensure_prewarm_pool(PREWARM_POOL_TARGET)
-    return render_template("index.html", project_id=PROJECT_ID)
+    okf_repo = _normalize_optional_github_repo(os.environ.get("OKF_GITHUB_REPO")) or OKF_GITHUB_REPO
+    deploy_key_secret = (
+        (os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME") or "").strip()
+        or GITHUB_DEPLOY_KEY_SECRET_NAME
+    )
+    return render_template(
+        "index.html",
+        project_id=PROJECT_ID,
+        okf_github_repo=okf_repo,
+        github_deploy_key_secret_name=deploy_key_secret,
+    )
 
 
 @app.after_request

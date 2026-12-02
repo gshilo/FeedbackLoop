@@ -114,7 +114,7 @@ if str(REPO_ROOT) not in sys.path:
 _ensure_google_stubs()
 
 # Avoid real GCP API calls during module import
-with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "test-project", "GEMINI_API_KEY": "test-key-123"}):
+with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "test-project"}):
     cs_agent = importlib.import_module("customer_service_agent.agent")
 
 
@@ -215,7 +215,7 @@ class TestCustomerServiceGitHubContext(unittest.TestCase):
 
         content = cs_agent.fetch_okf_via_git_ssh(
             FAKE_PRIVATE_KEY,
-            repo_name="gshilo/experthub_context",
+            repo_name="example-org/example-okf-repo",
             branch="main",
             repo_url=bare_dir,
         )
@@ -276,7 +276,10 @@ class TestCustomerServiceGitHubContext(unittest.TestCase):
                 f.write("OKF from mocked SSH")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        with mock.patch.object(
+        with mock.patch.dict(
+            os.environ,
+            {"OKF_GITHUB_REPO": "https://github.com/example-org/example-okf-repo.git"},
+        ), mock.patch.object(
             cs_agent.secretmanager, "SecretManagerServiceClient", return_value=mock_sm_instance
         ), mock.patch.object(cs_agent.subprocess, "run", side_effect=fake_run):
             result = cs_agent._fetch_okf_from_remote()
@@ -299,7 +302,7 @@ class TestCustomerServiceGitHubContext(unittest.TestCase):
                 "--single-branch",
             ],
         )
-        self.assertEqual(cmd[7], "git@github.com:gshilo/experthub_context.git")
+        self.assertEqual(cmd[7], "git@github.com:example-org/example-okf-repo.git")
 
         git_ssh_cmd = captured["env"]["GIT_SSH_COMMAND"]
         self.assertIn("-o IdentitiesOnly=yes", git_ssh_cmd)
@@ -365,7 +368,8 @@ class TestCustomerServiceGitHubContext(unittest.TestCase):
                 f.write("OKF content")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        with mock.patch.object(cs_agent.subprocess, "run", side_effect=fake_run):
+        with mock.patch.dict(os.environ, {"OKF_GITHUB_REPO": "example-org/example-okf-repo"}), \
+             mock.patch.object(cs_agent.subprocess, "run", side_effect=fake_run):
             res = cs_agent.fetch_okf_via_git_ssh(FAKE_PRIVATE_KEY)
 
         self.assertEqual(res, "OKF content")
@@ -386,12 +390,78 @@ class TestCustomerServiceGitHubContext(unittest.TestCase):
             self.assertTrue(os.path.exists(observed["key_path"]))
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=20)
 
-        with mock.patch.object(cs_agent.subprocess, "run", side_effect=fake_run_fail):
+        with mock.patch.dict(os.environ, {"OKF_GITHUB_REPO": "example-org/example-okf-repo"}), \
+             mock.patch.object(cs_agent.subprocess, "run", side_effect=fake_run_fail):
             res = cs_agent.fetch_okf_via_git_ssh(FAKE_PRIVATE_KEY)
 
         self.assertEqual(res, "")
         self.assertFalse(os.path.exists(observed["key_path"]))
         self.assertFalse(os.path.exists(observed["temp_dir"]))
+
+    def test_normalize_github_repo_accepts_valid_formats_and_rejects_invalid(self) -> None:
+        valid_cases = [
+            ("example-org/example-okf-repo", "example-org/example-okf-repo"),
+            ("git@github.com:example-org/example-okf-repo.git", "example-org/example-okf-repo"),
+            ("git@github.com:example-org/example-okf-repo", "example-org/example-okf-repo"),
+            ("ssh://git@github.com/example-org/example-okf-repo.git", "example-org/example-okf-repo"),
+            ("https://github.com/example-org/example-okf-repo.git", "example-org/example-okf-repo"),
+            ("https://github.com/example-org/example-okf-repo/", "example-org/example-okf-repo"),
+            ("https://github.com/example-org/example.okf_repo", "example-org/example.okf_repo"),
+        ]
+        for raw, expected in valid_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(cs_agent.normalize_github_repo(raw), expected)
+
+        invalid_cases = [
+            None,
+            "",
+            "   ",
+            "just-an-owner",
+            "owner/repo/extra",
+            "https://gitlab.com/example-org/repo.git",
+            "git@bitbucket.org:example-org/repo.git",
+            "owner/repo with spaces",
+            "../escape",
+        ]
+        for bad in invalid_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    cs_agent.normalize_github_repo(bad)
+
+    def test_fetch_okf_from_remote_fails_fast_when_okf_github_repo_unset(self) -> None:
+        env_without_repo = {k: v for k, v in os.environ.items() if k != "OKF_GITHUB_REPO"}
+        with mock.patch.dict(os.environ, env_without_repo, clear=True):
+            with self.assertRaises(ValueError):
+                cs_agent._fetch_okf_from_remote()
+
+    def test_custom_deploy_key_secret_name_env_override(self) -> None:
+        fake_response = types.SimpleNamespace(
+            payload=types.SimpleNamespace(data=FAKE_PRIVATE_KEY.encode("utf-8"))
+        )
+        mock_sm_instance = mock.MagicMock()
+        mock_sm_instance.access_secret_version.return_value = fake_response
+
+        def fake_run(cmd, **kwargs):
+            repo_dir = cmd[-1]
+            os.makedirs(repo_dir, exist_ok=True)
+            with open(os.path.join(repo_dir, "dynamic_context.md"), "w", encoding="utf-8") as f:
+                f.write("OKF custom secret")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OKF_GITHUB_REPO": "example-org/example-okf-repo",
+                "GITHUB_DEPLOY_KEY_SECRET_NAME": "custom-okf-deploy-key",
+            },
+        ), mock.patch.object(
+            cs_agent.secretmanager, "SecretManagerServiceClient", return_value=mock_sm_instance
+        ), mock.patch.object(cs_agent.subprocess, "run", side_effect=fake_run):
+            result = cs_agent._fetch_okf_from_remote()
+
+        self.assertEqual(result, "OKF custom secret")
+        req_name = mock_sm_instance.access_secret_version.call_args.kwargs["request"]["name"]
+        self.assertTrue(req_name.endswith("/secrets/custom-okf-deploy-key/versions/latest"))
 
 
 if __name__ == "__main__":

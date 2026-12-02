@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "test-project", "GEMINI_API_KEY": "test-key-123"}):
+with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "test-project"}):
     cs_agent = importlib.import_module("customer_service_agent.agent")
 
 
@@ -72,7 +72,7 @@ class TestCustomerServiceErrorHandling(unittest.TestCase):
             stderr="Permission denied (publickey).",
         )
         with mock.patch.object(cs_agent.subprocess, "run", return_value=failed_proc):
-            content = cs_agent.fetch_okf_via_git_ssh(fake_key)
+            content = cs_agent.fetch_okf_via_git_ssh(fake_key, repo_name="example-org/example-okf-repo")
 
         self.assertEqual(content, "")
         last_err = cs_agent.get_okf_last_error()

@@ -246,7 +246,7 @@ class TestFrontendAgentDelegation(unittest.TestCase):
             }
         ]
 
-        with patch.object(frontend_app, "CUSTOMER_SERVICE_AGENT_ID", "2556039354015285248"), \
+        with patch.object(frontend_app, "CUSTOMER_SERVICE_AGENT_ID", "1111111111111111111"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             text, tools = frontend_app._execute_service_turn(
                 adk_session_id="sess-123",
@@ -297,7 +297,7 @@ class TestFrontendAgentDelegation(unittest.TestCase):
             },
         ]
 
-        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "8810413336526061568"), \
+        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "2222222222222222222"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             persona = frontend_app._initiate_customer_persona_via_agent("cust-sess-1", "cust_424242")
 
@@ -347,7 +347,7 @@ class TestFrontendAgentDelegation(unittest.TestCase):
             },
         ]
 
-        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "8810413336526061568"), \
+        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "2222222222222222222"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             rating, desc, persisted = frontend_app._evaluate_and_persist_customer_rating(
                 cust_session_id="cust-sess-1",
@@ -364,7 +364,7 @@ class TestFrontendAgentDelegation(unittest.TestCase):
     def test_local_write_customer_rating_disabled_when_customer_agent_id_set(self):
         import frontend.app as frontend_app
 
-        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "8810413336526061568"):
+        with patch.object(frontend_app, "CUSTOMER_AGENT_ID", "2222222222222222222"):
             result = frontend_app._local_write_customer_rating(
                 customer_id=123,
                 customer_name="Test User",
@@ -400,7 +400,7 @@ class TestFrontendAgentDelegation(unittest.TestCase):
             }
         ]
 
-        with patch.object(frontend_app, "AUDITOR_AGENT_ID", "4360856904684011520"), \
+        with patch.object(frontend_app, "AUDITOR_AGENT_ID", "3333333333333333333"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             res = frontend_app._call_auditor_agent_tool("get_analytics_summary", "Run summary")
 
@@ -417,7 +417,7 @@ class TestFrontendAgentDelegation(unittest.TestCase):
                 }
             }
         ]
-        with patch.object(frontend_app, "AUDITOR_AGENT_ID", "4360856904684011520"), \
+        with patch.object(frontend_app, "AUDITOR_AGENT_ID", "3333333333333333333"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine):
             res_text = frontend_app._call_auditor_agent_tool("get_analytics_summary", "Run summary")
 
@@ -468,11 +468,16 @@ class TestFrontendAgentDelegation(unittest.TestCase):
 
         called_tools = []
 
+        import threading
+
+        main_tid = threading.get_ident()
+
         def _fake_call_auditor(tool_name, prompt, user_id_prefix="frontend_auditor"):
-            called_tools.append(tool_name)
+            if threading.get_ident() == main_tid:
+                called_tools.append(tool_name)
             return mock_responses[tool_name]
 
-        with patch.object(frontend_app, "AUDITOR_AGENT_ID", "4360856904684011520"), \
+        with patch.object(frontend_app, "AUDITOR_AGENT_ID", "3333333333333333333"), \
              patch.object(frontend_app, "_call_auditor_agent_tool", side_effect=_fake_call_auditor), \
              patch.object(frontend_app, "invalidate_prewarm_pool"), \
              patch.object(frontend_app, "LATEST_AUDITOR_QUERIES", []), \
@@ -553,7 +558,7 @@ class TestFrontendAgentDelegation(unittest.TestCase):
         ]
 
         client = frontend_app.app.test_client()
-        with patch.object(frontend_app, "CUSTOMER_SERVICE_AGENT_ID", "2556039354015285248"), \
+        with patch.object(frontend_app, "CUSTOMER_SERVICE_AGENT_ID", "1111111111111111111"), \
              patch.object(frontend_app, "_get_agent_engine", return_value=fake_engine), \
              patch.object(frontend_app, "_get_local_customer_service_module", side_effect=AssertionError("Must not import locally")):
             resp = client.get("/api/agent/instructions")

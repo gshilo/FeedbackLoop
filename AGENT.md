@@ -29,15 +29,15 @@ ExpertHub is a closed-loop, self-improving multi-agent system built on the **Goo
                                    │
                                    ▼
          ┌─────────────────────────────────────────────────────┐
-         │  Dynamic OKF Rules in GitHub (experthub_context)    │
+         │  Dynamic OKF Rules in GitHub (<YOUR_OKF_GITHUB_REPO>)│
          │        (dynamic_context.md: new_version -> main)    │
          └─────────────────────────────────────────────────────┘
 ```
 
 The system consists of three specialized agents:
-1. [**Customer Service Agent**](file:///home/admin_gshilo_altostrat_com/experthub/customer_service_agent/AGENT.md): Realistic human-like customer support agent on live chat (max 2-3 sentences, plain text without bolding or long dashes, non-sycophantic tone with realistic pushback and slight conflict when defending store policies).
-2. [**Customer Simulator Agent**](file:///home/admin_gshilo_altostrat_com/experthub/customer_agent/AGENT.md): Model-driven simulator (`gemini-3.8-flash`) generating novel personas, diverse complaints, and authentic multi-turn pushback live on every session trigger.
-3. [**Auditor Agent**](file:///home/admin_gshilo_altostrat_com/experthub/auditor_agent/AGENT.md): Multi-stage analytical engine evaluating CSAT ratings and telemetry, formulating token optimizations, authoring Open Knowledge Format (OKF v0.2) rules, and powering the Customer Analysis engine with in-database BigQuery AI functions and A2UI 0.9.1 dynamic visualizations.
+1. [**Customer Service Agent**](customer_service_agent/AGENT.md): Realistic human-like customer support agent on live chat (max 2-3 sentences, plain text without bolding or long dashes, non-sycophantic tone with realistic pushback and slight conflict when defending store policies).
+2. [**Customer Simulator Agent**](customer_agent/AGENT.md): Model-driven simulator (`gemini-3.8-flash`) generating novel personas, diverse complaints, and authentic multi-turn pushback live on every session trigger.
+3. [**Auditor Agent**](auditor_agent/AGENT.md): Multi-stage analytical engine evaluating CSAT ratings and telemetry, formulating token optimizations, authoring Open Knowledge Format (OKF v0.2) rules, and powering the Customer Analysis engine with in-database BigQuery AI functions and A2UI 0.9.1 dynamic visualizations.
 
 ---
 
@@ -51,41 +51,37 @@ In accordance with Google Cloud enterprise security best practices:
 ### Secret Manager Credential Inventory
 | Secret ID | Version | Description | Target Component |
 | :--- | :--- | :--- | :--- |
-| `gemini-api-key` | `latest` (v1) | Gemini API Key for model inference (`gemini-3.8-flash`) | Customer Service, Customer, Auditor, Frontend |
-| `google-api-key` | `latest` (v1) | Compatibility alias for Google GenAI SDK | Customer Service, Customer, Auditor, Frontend |
-| `github-deploy-key` | `latest` | SSH deploy key for `gshilo/experthub_context` OKF sync | Customer Service, Auditor, Frontend, Reset CLI |
+| `github-deploy-key` *(default; configurable via `GITHUB_DEPLOY_KEY_SECRET_NAME`)* | `latest` | Pre-created SSH deploy key for `<YOUR_OKF_GITHUB_REPO>` (`OKF_GITHUB_REPO`) OKF sync | Customer Service, Auditor, Reset CLI |
 
-### Dynamic Runtime Key Resolution (`ensure_gemini_api_key`)
-At application and agent startup, each component invokes `ensure_gemini_api_key(project_id)`:
-1. Inspects `os.environ` for existing `GEMINI_API_KEY` or `GOOGLE_API_KEY`.
-2. If absent or placeholder, queries Google Cloud Secret Manager for secret `gemini-api-key` (falling back to `google-api-key`).
-3. Dynamically injects the retrieved key into `os.environ["GEMINI_API_KEY"]` and `os.environ["GOOGLE_API_KEY"]`.
-4. Initializes `google.genai.Client` and ADK `GoogleLLM`, completely eliminating the `ValueError: No API key was provided` runtime exception.
+### Vertex AI IAM / ADC Authentication
+All Gemini model inference (`gemini-3.8-flash`) authenticates natively through **Google Cloud IAM / Application Default Credentials (ADC)**—no Gemini API key is required:
+1. All three agents and the Cloud Run frontend set `GOOGLE_GENAI_USE_VERTEXAI=true` and `GOOGLE_CLOUD_LOCATION=global`, routing `google.genai.Client` and ADK `Agent` calls through Vertex AI using the service account's `roles/aiplatform.user` role.
+2. BigQuery AI functions (`AI.IF`, `AI.GENERATE`, `AI.CLASSIFY`, `AI.SCORE`) authenticate via the `us.gemini` BigQuery Cloud Resource connection service account (`roles/aiplatform.user`).
 
 ---
 
 ## 3. Dynamic Context & GitHub Lifecycle
 
-The system self-improves by maintaining an Open Knowledge Format (OKF v0.2) document (`dynamic_context.md`) in GitHub repository `https://github.com/gshilo/experthub_context.git`, authenticated over SSH via Google Cloud Secret Manager (`github-deploy-key`).
+The system self-improves by maintaining an Open Knowledge Format (OKF v0.2) document (`dynamic_context.md`) in your configured GitHub repository (`OKF_GITHUB_REPO`, accepting `owner/repo` or a full GitHub SSH/HTTPS URL), authenticated over SSH via a pre-created Google Cloud Secret Manager secret (`github-deploy-key` by default, configurable via `GITHUB_DEPLOY_KEY_SECRET_NAME`).
 
 ### Branching & Dynamic Loading Protocol:
 1. **Auditor Rule Authoring (`new_version` branch):**
-   * The Auditor Agent clones `gshilo/experthub_context` using the `github-deploy-key` secret from Secret Manager.
+   * The Auditor Agent clones `<YOUR_OKF_GITHUB_REPO>` using the deploy key secret from Secret Manager.
    * Reads existing OKF rules from `dynamic_context.md` (if present), deduplicates newly formulated policies and directives, and commits/pushes the updated file to branch `new_version` awaiting human review.
 2. **Human Review & Promotion (`new_version` -> `main`):**
    * An operator reviews the proposed OKF rule changes on `new_version` and merges them into `main`.
 3. **Live Context Consumption (`main` branch):**
-   * The Customer Service Agent retrieves `dynamic_context.md` from branch `main` of `gshilo/experthub_context` (using `github-deploy-key` from Secret Manager with TTL caching).
+   * The Customer Service Agent retrieves `dynamic_context.md` from branch `main` of `<YOUR_OKF_GITHUB_REPO>` (using the deploy key secret from Secret Manager with TTL caching).
    * When dynamic rules are present on `main`, they supersede baseline friction and gatekeeping. If the file is not yet populated on `main`, the agent uses its baseline demeanor.
 
 ---
 
 ## 4. Agent Profiles & Reference Documentation
 
-* [**Customer Service Agent Documentation (`customer_service_agent/AGENT.md`)**](file:///home/admin_gshilo_altostrat_com/experthub/customer_service_agent/AGENT.md): Realistic human-like customer support representative protocols, strict 2-3 sentence response limits, zero markdown bolding (`**`), zero long dashes, dynamic order registry (`register_customer_order`), instruction inspection tool (`get_instructions`), fuzzy catalog search, and realistic slight conflict when defending store policies.
-* [**Customer Simulator Agent Documentation (`customer_agent/AGENT.md`)**](file:///home/admin_gshilo_altostrat_com/experthub/customer_agent/AGENT.md): Live model-based persona synthesis (`gemini-3.8-flash`), live turn generation (`generate_customer_turn`), diverse mixtures of problem domains, products, personalities, and patience, multi-turn dialogue progression, and BigQuery customer ratings persistence rubric (`demo.customer_ratings`).
-* [**Auditor Agent Documentation (`auditor_agent/AGENT.md`)**](file:///home/admin_gshilo_altostrat_com/experthub/auditor_agent/AGENT.md): 3-stage sequential multi-agent audit pipeline (Telemetry Analyzer, Token Efficiency Optimizer, OKF Author & Committer), BigQuery AI pushdown engine (`query_customer_analysis_static_bq`, `process_customer_analysis_query`), dynamic A2UI 0.9.1 protocol generation, BigQuery AI functions skill (`bigquery-ai-functions`), ADK Agent Analytics telemetry skill (`adk-agent-telemetry`), and GitHub sync protocol.
-* [**Frontend Application Documentation (`frontend/AGENT.md`)**](file:///home/admin_gshilo_altostrat_com/experthub/frontend/AGENT.md): Flask orchestration, dynamic ADK `InMemoryRunner` session execution, SSE streaming protocol, Customer Analysis tab (static BigQuery AI dashboard & dynamic A2UI 0.9.1 surfaces), "Show instructions" inspection modal and API (`/api/agent/instructions`), telemetry graphs, and human-in-the-loop review interface.
+* [**Customer Service Agent Documentation (`customer_service_agent/AGENT.md`)**](customer_service_agent/AGENT.md): Realistic human-like customer support representative protocols, strict 2-3 sentence response limits, zero markdown bolding (`**`), zero long dashes, dynamic order registry (`register_customer_order`), instruction inspection tool (`get_instructions`), fuzzy catalog search, and realistic slight conflict when defending store policies.
+* [**Customer Simulator Agent Documentation (`customer_agent/AGENT.md`)**](customer_agent/AGENT.md): Live model-based persona synthesis (`gemini-3.8-flash`), live turn generation (`generate_customer_turn`), diverse mixtures of problem domains, products, personalities, and patience, multi-turn dialogue progression, and BigQuery customer ratings persistence rubric (`demo.customer_ratings`).
+* [**Auditor Agent Documentation (`auditor_agent/AGENT.md`)**](auditor_agent/AGENT.md): 3-stage sequential multi-agent audit pipeline (Telemetry Analyzer, Token Efficiency Optimizer, OKF Author & Committer), BigQuery AI pushdown engine (`query_customer_analysis_static_bq`, `process_customer_analysis_query`), dynamic A2UI 0.9.1 protocol generation, BigQuery AI functions skill (`bigquery-ai-functions`), ADK Agent Analytics telemetry skill (`adk-agent-telemetry`), and GitHub sync protocol.
+* [**Frontend Application Documentation (`frontend/AGENT.md`)**](frontend/AGENT.md): Flask orchestration, dynamic ADK `InMemoryRunner` session execution, SSE streaming protocol, Customer Analysis tab (static BigQuery AI dashboard & dynamic A2UI 0.9.1 surfaces), "Show instructions" inspection modal and API (`/api/agent/instructions`), telemetry graphs, and human-in-the-loop review interface.
 
 ---
 
@@ -103,45 +99,47 @@ All agents and services adhere to the following dependency and telemetry baselin
 
 ## 6. Deployed Vertex AI Agent Engine Endpoints & Reasoning Engine IDs
 
-The multi-agent ecosystem is actively deployed to Google Cloud across the following managed resources:
+After deploying with `./deploy_terraform.sh` (or `terraform apply`), Terraform outputs the provisioned resource identifiers and URLs for your GCP project:
 
-| Component | Architecture | Resource Identifier | Console URL | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **Customer Service Agent** | Vertex AI Agent Engine | `projects/537563976049/locations/us-central1/reasoningEngines/2556039354015285248` | [Playground](https://console.cloud.google.com/vertex-ai/agents/agent-engines/locations/us-central1/agent-engines/2556039354015285248/playground?project=experthub-510907) | Active / Deployed |
-| **Customer Simulator Agent** | Vertex AI Agent Engine | `projects/537563976049/locations/us-central1/reasoningEngines/8810413336526061568` | [Playground](https://console.cloud.google.com/vertex-ai/agents/agent-engines/locations/us-central1/agent-engines/8810413336526061568/playground?project=experthub-510907) | Active / Deployed |
-| **Auditor Agent** | Vertex AI Agent Engine | `projects/537563976049/locations/us-central1/reasoningEngines/4360856904684011520` | [Playground](https://console.cloud.google.com/vertex-ai/agents/agent-engines/locations/us-central1/agent-engines/4360856904684011520/playground?project=experthub-510907) | Active / Deployed |
-| **Frontend Web Application** | Google Cloud Run | Service: `experthub-frontend` | [Live Web App](https://experthub-frontend-537563976049.us-central1.run.app) | Serving 100% Traffic |
+| Component | Architecture | Resource Identifier Pattern | Terraform Output |
+| :--- | :--- | :--- | :--- |
+| **Customer Service Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
+| **Customer Simulator Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
+| **Auditor Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
+| **Frontend Web Application** | Google Cloud Run | Service: `experthub-frontend` (`<YOUR_CLOUD_RUN_URL>`) | `frontend_url` |
 
 ### Component Redeployment Commands:
 ```bash
 # Redeploy Customer Service Agent to Vertex AI Agent Engine
+OKF_GITHUB_REPO=<YOUR_OKF_GITHUB_REPO> \
 python customer_service_agent/deploy.py \
-    --project=experthub-510907 \
+    --project=<YOUR_GCP_PROJECT_ID> \
     --region=us-central1 \
-    --agent_engine_id=2556039354015285248 \
+    --agent_engine_id=<REASONING_ENGINE_ID> \
     --otel_to_cloud
 
 # Redeploy Customer Simulator Agent to Vertex AI Agent Engine
 python customer_agent/deploy.py \
-    --project=experthub-510907 \
+    --project=<YOUR_GCP_PROJECT_ID> \
     --region=us-central1 \
-    --agent_engine_id=8810413336526061568 \
+    --agent_engine_id=<REASONING_ENGINE_ID> \
     --otel_to_cloud
 
 # Redeploy Auditor Agent to Vertex AI Agent Engine
+OKF_GITHUB_REPO=<YOUR_OKF_GITHUB_REPO> \
 python auditor_agent/deploy.py \
-    --project=experthub-510907 \
+    --project=<YOUR_GCP_PROJECT_ID> \
     --region=us-central1 \
-    --agent_engine_id=4360856904684011520 \
+    --agent_engine_id=<REASONING_ENGINE_ID> \
     --otel_to_cloud
 
-# Redeploy Frontend Web Application to Google Cloud Run
+# Redeploy Frontend Web Application to Google Cloud Run (or run ./deploy_terraform.sh --build-image)
 gcloud run deploy experthub-frontend \
     --source . \
     --region us-central1 \
-    --project experthub-510907 \
+    --project <YOUR_GCP_PROJECT_ID> \
     --allow-unauthenticated \
-    --set-env-vars GOOGLE_CLOUD_PROJECT=experthub-510907,GCP_REGION=us-central1
+    --set-env-vars GOOGLE_CLOUD_PROJECT=<YOUR_GCP_PROJECT_ID>,GCP_REGION=us-central1
 ```
 
 ---

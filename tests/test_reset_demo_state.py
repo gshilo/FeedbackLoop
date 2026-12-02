@@ -229,6 +229,7 @@ class TestResetGitAndCliErrorSurfacing(unittest.TestCase):
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             ok = reset_demo_state.reset_git_repository(
                 project_id="test-proj",
+                repo_url_ssh="example-org/example-okf-repo",
                 deploy_key_override="-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
                 dry_run=False,
             )
@@ -251,6 +252,7 @@ class TestResetGitAndCliErrorSurfacing(unittest.TestCase):
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             ok = reset_demo_state.reset_git_repository(
                 project_id="test-proj",
+                repo_url_ssh="example-org/example-okf-repo",
                 deploy_key_override="-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
                 dry_run=False,
             )
@@ -274,13 +276,65 @@ class TestResetGitAndCliErrorSurfacing(unittest.TestCase):
         with patch.object(
             sys,
             "argv",
-            ["reset_demo_state.py", "--project", "test-proj", "--yes", "--key-file", "/nonexistent/deploy_key"],
+            [
+                "reset_demo_state.py",
+                "--project",
+                "test-proj",
+                "--okf-repo",
+                "example-org/example-okf-repo",
+                "--yes",
+                "--key-file",
+                "/nonexistent/deploy_key",
+            ],
         ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as ctx:
                 reset_demo_state.main()
 
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("Unable to read SSH deploy key file", stderr.getvalue())
+
+    def test_main_requires_okf_repo_unless_skip_github(self):
+        env_without_repo = {k: v for k, v in os.environ.items() if k != "OKF_GITHUB_REPO"}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env_without_repo, clear=True), \
+             patch.object(sys, "argv", ["reset_demo_state.py", "--project", "test-proj", "--yes", "--dry-run"]), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                reset_demo_state.main()
+
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("OKF GitHub repository is required", stderr.getvalue())
+
+        stdout2, stderr2 = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env_without_repo, clear=True), \
+             patch.object(reset_demo_state, "truncate_bigquery_tables", return_value=True) as mock_bq, \
+             patch.object(
+                 sys,
+                 "argv",
+                 ["reset_demo_state.py", "--project", "test-proj", "--skip-github", "--yes", "--dry-run"],
+             ), \
+             contextlib.redirect_stdout(stdout2), contextlib.redirect_stderr(stderr2):
+            with self.assertRaises(SystemExit) as ctx2:
+                reset_demo_state.main()
+
+        self.assertEqual(ctx2.exception.code, 0)
+        mock_bq.assert_called_once_with("test-proj", dry_run=True)
+
+    def test_to_github_ssh_url_normalizes_all_formats(self):
+        self.assertEqual(
+            reset_demo_state.to_github_ssh_url("example-org/example-okf-repo"),
+            "git@github.com:example-org/example-okf-repo.git",
+        )
+        self.assertEqual(
+            reset_demo_state.to_github_ssh_url("https://github.com/example-org/example-okf-repo/"),
+            "git@github.com:example-org/example-okf-repo.git",
+        )
+        self.assertEqual(
+            reset_demo_state.to_github_ssh_url("git@github.com:example-org/example-okf-repo.git"),
+            "git@github.com:example-org/example-okf-repo.git",
+        )
+        with self.assertRaises(ValueError):
+            reset_demo_state.to_github_ssh_url("not-a-repo")
 
 
 if __name__ == "__main__":

@@ -327,7 +327,8 @@ class TestAuditorGitHubSync(unittest.TestCase):
             stderr="git@github.com: Permission denied (publickey).",
         )
 
-        with mock.patch.object(auditor.tempfile, "mkdtemp", side_effect=tracking_mkdtemp), \
+        with mock.patch.dict(os.environ, {"OKF_GITHUB_REPO": "example-org/example-okf-repo"}), \
+             mock.patch.object(auditor.tempfile, "mkdtemp", side_effect=tracking_mkdtemp), \
              mock.patch.object(auditor.subprocess, "run", return_value=failed_clone), \
              mock.patch.object(auditor, "get_secret", return_value=FAKE_DEPLOY_KEY):
             ok, msg, _, branch = auditor.sync_okf_rules_to_github(
@@ -344,7 +345,8 @@ class TestAuditorGitHubSync(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(d, "id_ed25519")))
 
     def test_run_audit_pipeline_returns_clean_github_report(self) -> None:
-        with mock.patch.object(auditor, "query_customer_feedback_analysis_bq", return_value=self.sample_analysis), \
+        with mock.patch.dict(os.environ, {"OKF_GITHUB_REPO": "git@github.com:example-org/example-okf-repo.git"}), \
+             mock.patch.object(auditor, "query_customer_feedback_analysis_bq", return_value=self.sample_analysis), \
              mock.patch.object(auditor, "query_agent_telemetry_analysis_bq", return_value=self.sample_token_opt), \
              mock.patch.object(
                  auditor,
@@ -357,7 +359,7 @@ class TestAuditorGitHubSync(unittest.TestCase):
         self.assertTrue(report["github_commit_success"])
         self.assertEqual(report["github_commit_status"], "Pushed to new_version (@ abc1234)")
         self.assertEqual(report["target_branch"], "new_version")
-        self.assertEqual(report["repo"], "gshilo/experthub_context")
+        self.assertEqual(report["repo"], "example-org/example-okf-repo")
         self.assertEqual(report["workflow_state"], "AWAITING_HUMAN_REVIEW")
         self.assertEqual(report["okf_file"], "dynamic_context.md")
         self.assertNotIn("target_bucket", report)
@@ -365,6 +367,58 @@ class TestAuditorGitHubSync(unittest.TestCase):
         self.assertNotIn("storage_sync_status", report)
         self.assertNotIn("ACTIVE_IN_GCS", str(report))
         self.assertNotIn("gs://", str(report))
+
+    def test_normalize_github_repo_and_fail_fast_when_unset(self) -> None:
+        self.assertEqual(
+            auditor.normalize_github_repo("example-org/example-okf-repo"),
+            "example-org/example-okf-repo",
+        )
+        self.assertEqual(
+            auditor.normalize_github_repo("git@github.com:example-org/example-okf-repo.git"),
+            "example-org/example-okf-repo",
+        )
+        self.assertEqual(
+            auditor.normalize_github_repo("https://github.com/example-org/example-okf-repo/"),
+            "example-org/example-okf-repo",
+        )
+        with self.assertRaises(ValueError):
+            auditor.normalize_github_repo("")
+        with self.assertRaises(ValueError):
+            auditor.normalize_github_repo("https://gitlab.com/example-org/repo.git")
+
+        env_without_repo = {k: v for k, v in os.environ.items() if k != "OKF_GITHUB_REPO"}
+        with mock.patch.dict(os.environ, env_without_repo, clear=True):
+            with self.assertRaises(ValueError):
+                auditor.sync_okf_rules_to_github(self.sample_analysis, self.sample_token_opt)
+
+    def test_deploy_scripts_build_temp_env_files_and_fail_fast_without_okf_repo(self) -> None:
+        import json
+
+        for mod_name in ("auditor_agent.deploy", "customer_service_agent.deploy"):
+            with self.subTest(module=mod_name):
+                deploy_mod = importlib.import_module(mod_name)
+                agent_dir = os.path.dirname(os.path.abspath(deploy_mod.__file__))
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    cfg_path, env_path = deploy_mod._build_temp_deploy_files(
+                        agent_dir=agent_dir,
+                        tmp_dir=tmp_dir,
+                        okf_github_repo="example-org/example-okf-repo",
+                        deploy_key_secret_name="custom-deploy-key",
+                    )
+                    with open(cfg_path, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    self.assertEqual(cfg["env_vars"]["OKF_GITHUB_REPO"], "example-org/example-okf-repo")
+                    self.assertEqual(cfg["env_vars"]["GITHUB_DEPLOY_KEY_SECRET_NAME"], "custom-deploy-key")
+                    with open(env_path, "r", encoding="utf-8") as f:
+                        env_text = f.read()
+                    self.assertIn("OKF_GITHUB_REPO=example-org/example-okf-repo", env_text)
+                    self.assertIn("GITHUB_DEPLOY_KEY_SECRET_NAME=custom-deploy-key", env_text)
+
+                env_without_repo = {k: v for k, v in os.environ.items() if k != "OKF_GITHUB_REPO"}
+                with mock.patch.dict(os.environ, env_without_repo, clear=True), \
+                     mock.patch.object(sys, "argv", ["deploy.py", "--project=test-project-id", "--dry-run"]):
+                    rc = deploy_mod.main()
+                self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

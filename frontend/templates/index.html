@@ -2379,7 +2379,14 @@
             </div>`;
         } else {
           const statusMsg = report.github_commit_status || '';
-          const isDeployKeyNotice = statusMsg.toLowerCase().includes('deploy key') || statusMsg.toLowerCase().includes('publickey') || statusMsg.toLowerCase().includes('github-deploy-key');
+          const configuredOkfRepo = {{ (okf_github_repo or '') | tojson }};
+          const deployKeySecret = {{ (github_deploy_key_secret_name or 'github-deploy-key') | tojson }};
+          const effectiveRepo = report.repo || configuredOkfRepo;
+          const safeSecret = escapeHtml(deployKeySecret);
+          const deployKeysLink = effectiveRepo
+            ? `<a href="https://github.com/${encodeURI(effectiveRepo)}/settings/keys/new" target="_blank" style="color: #60a5fa; text-decoration: underline; font-weight: bold;">GitHub &gt; Repo Settings &gt; Deploy keys</a>`
+            : `<strong>GitHub &gt; Repo Settings &gt; Deploy keys</strong>`;
+          const isDeployKeyNotice = statusMsg.toLowerCase().includes('deploy key') || statusMsg.toLowerCase().includes('publickey') || statusMsg.toLowerCase().includes(deployKeySecret.toLowerCase());
           statsEl.innerHTML = ratingsBannerHtml + `
             <div style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 6px; padding: 0.6rem 0.8rem; margin-bottom: 0.6rem;">
               <div style="color: #fbbf24; font-weight: 600; display: flex; align-items: center; gap: 0.4rem;">
@@ -2389,10 +2396,10 @@
               <div style="color: #cbd5e1; font-size: 0.8rem; margin-top: 0.25rem; line-height: 1.4;">${statusMsg}</div>
               <div style="margin-top: 0.5rem; background: rgba(0,0,0,0.35); border-radius: 4px; padding: 0.5rem 0.6rem; font-size: 0.75rem; color: #e2e8f0; line-height: 1.5;">
                 <div style="color: #93c5fd; font-weight: 600; margin-bottom: 0.25rem;">
-                  Ensure the SSH deploy key is stored in Secret Manager (<code>github-deploy-key</code>) and its public key is added with <strong>"Allow write access"</strong> under <a href="https://github.com/gshilo/experthub_context/settings/keys/new" target="_blank" style="color: #60a5fa; text-decoration: underline; font-weight: bold;">GitHub &gt; Repo Settings &gt; Deploy keys</a>.
+                  Ensure the SSH deploy key is stored in Secret Manager (<code>${safeSecret}</code>) and its public key is added with <strong>"Allow write access"</strong> under ${deployKeysLink}.
                 </div>
                 <div style="margin-top: 0.35rem; background: #0f172a; border-radius: 3px; padding: 0.35rem 0.5rem; font-family: monospace; color: #a5f3fc; word-break: break-all;">
-                  gcloud secrets versions add github-deploy-key --data-file=/path/to/id_ed25519
+                  gcloud secrets versions add ${safeSecret} --data-file=/path/to/id_ed25519
                 </div>
               </div>
             </div>`;

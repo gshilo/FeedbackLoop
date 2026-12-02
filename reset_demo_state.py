@@ -6,7 +6,9 @@ Resets the state of the system for a fresh demo run:
 1. Truncates BigQuery tables:
    - demo.customer_ratings
    - agent_telemetry.agent_events
-2. In GitHub repository https://github.com/gshilo/experthub_context.git (via Secret Manager `github-deploy-key`):
+2. In the configured OKF GitHub repository (via `--okf-repo` or `OKF_GITHUB_REPO`
+   and Secret Manager deploy key `--deploy-key-secret` / `GITHUB_DEPLOY_KEY_SECRET_NAME`,
+   default `github-deploy-key`):
    - Removes all files from branch `new_version`, merges into `main`, and pushes both branches (restoring Customer Service Agent to baseline demeanor)
 
 IMPORTANT (BigQuery / Agent Engine telemetry):
@@ -20,6 +22,7 @@ Storage Write API writes (`403 ... (or it may not exist)`). Always use
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +51,55 @@ def _ensure_venv() -> None:
 
 
 _ensure_venv()
+
+
+_GITHUB_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def normalize_github_repo(raw: Optional[str]) -> str:
+    """Normalizes 'owner/repo' or a GitHub SSH/HTTPS URL into canonical 'owner/repo'.
+
+    Raises ValueError if unset, empty, or not a valid GitHub repository identifier.
+    """
+    value = (raw or "").strip()
+    if not value:
+        raise ValueError(
+            "OKF GitHub repository is required. Pass --okf-repo <owner/repo|url> "
+            "or set OKF_GITHUB_REPO (unless --skip-github / --bq-only is used)."
+        )
+    cleaned = value.rstrip("/")
+    ssh_match = re.match(r"^(?:ssh://)?git@github\.com[:/](.+)$", cleaned, flags=re.IGNORECASE)
+    https_match = re.match(r"^https?://(?:www\.)?github\.com/(.+)$", cleaned, flags=re.IGNORECASE)
+    if ssh_match:
+        cleaned = ssh_match.group(1)
+    elif https_match:
+        cleaned = https_match.group(1)
+    elif "://" in cleaned or "@" in cleaned:
+        raise ValueError(
+            f"Invalid --okf-repo / OKF_GITHUB_REPO value {raw!r}: only GitHub repositories "
+            "('owner/repo', 'git@github.com:owner/repo.git', or 'https://github.com/owner/repo') are supported."
+        )
+    cleaned = cleaned.rstrip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    cleaned = cleaned.rstrip("/")
+    parts = cleaned.split("/")
+    if (
+        len(parts) != 2
+        or not all(parts)
+        or any(p in (".", "..") or not _GITHUB_REPO_SEGMENT_RE.match(p) for p in parts)
+    ):
+        raise ValueError(
+            f"Invalid --okf-repo / OKF_GITHUB_REPO value {raw!r}: expected 'owner/repo' "
+            "or a GitHub SSH/HTTPS URL."
+        )
+    return f"{parts[0]}/{parts[1]}"
+
+
+def to_github_ssh_url(raw: Optional[str]) -> str:
+    """Normalizes a GitHub repo spec to 'git@github.com:<owner>/<repo>.git'."""
+    owner_repo = normalize_github_repo(raw)
+    return f"git@github.com:{owner_repo}.git"
 
 
 def get_default_project() -> str:
@@ -251,8 +303,9 @@ def run_git_command(cmd: list, cwd: str, env: dict, desc: str) -> subprocess.Com
 
 def reset_git_repository(
     project_id: str,
-    repo_url_ssh: str = "git@github.com:gshilo/experthub_context.git",
+    repo_url_ssh: Optional[str] = None,
     deploy_key_override: Optional[str] = None,
+    deploy_key_secret: Optional[str] = None,
     dry_run: bool = False,
 ) -> bool:
     """
@@ -260,11 +313,25 @@ def reset_git_repository(
     then pushes both branches to origin.
     """
     print("\n--- [2/2] Git Repository State Reset ---")
-    print(f"[*] Target repository: {repo_url_ssh}")
+    if repo_url_ssh is None:
+        resolved_ssh_url = to_github_ssh_url(os.environ.get("OKF_GITHUB_REPO"))
+    elif repo_url_ssh.startswith("file://") or os.path.isabs(repo_url_ssh):
+        resolved_ssh_url = repo_url_ssh
+    else:
+        resolved_ssh_url = to_github_ssh_url(repo_url_ssh)
 
-    deploy_key = deploy_key_override or get_deploy_key(project_id)
+    secret_name = (
+        (deploy_key_secret or os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME") or "github-deploy-key").strip()
+        or "github-deploy-key"
+    )
+    print(f"[*] Target repository: {resolved_ssh_url}")
+
+    deploy_key = deploy_key_override or get_deploy_key(project_id, secret_id=secret_name)
     if not deploy_key:
-        print("[ERROR] Could not find SSH deploy key in Secret Manager ('github-deploy-key') or environment.", file=sys.stderr)
+        print(
+            f"[ERROR] Could not find SSH deploy key in Secret Manager ('{secret_name}') or environment.",
+            file=sys.stderr,
+        )
         return False
 
     # Setup temporary key file
@@ -292,7 +359,7 @@ def reset_git_repository(
         with tempfile.TemporaryDirectory() as temp_dir:
             print(f"[*] Cloning repository into temporary directory...")
             run_git_command(
-                ["git", "clone", repo_url_ssh, temp_dir],
+                ["git", "clone", resolved_ssh_url, temp_dir],
                 cwd=".",
                 env=git_env,
                 desc="git clone",
@@ -413,7 +480,7 @@ def reset_git_repository(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Reset ExpertHub demo state (Truncate BigQuery tables and clear OKF dynamic context in GitHub repo gshilo/experthub_context)."
+        description="Reset ExpertHub demo state (truncate BigQuery tables and clear OKF dynamic context in the configured GitHub repository)."
     )
     parser.add_argument(
         "--project",
@@ -421,8 +488,18 @@ def main():
         help="Google Cloud Project ID (default: detected from env or gcloud config)",
     )
     parser.add_argument(
+        "--okf-repo",
+        default=os.environ.get("OKF_GITHUB_REPO", ""),
+        help="Target OKF GitHub repository ('owner/repo' or GitHub SSH/HTTPS URL). Defaults to OKF_GITHUB_REPO env var; required unless --skip-github / --bq-only is set.",
+    )
+    parser.add_argument(
+        "--deploy-key-secret",
+        default=os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "github-deploy-key"),
+        help="Secret Manager secret name for the SSH deploy key (default: GITHUB_DEPLOY_KEY_SECRET_NAME or 'github-deploy-key').",
+    )
+    parser.add_argument(
         "--key-file",
-        help="Optional path to private SSH deploy key file (overrides Secret Manager 'github-deploy-key').",
+        help="Optional path to private SSH deploy key file (overrides Secret Manager deploy key).",
     )
     parser.add_argument(
         "-y",
@@ -438,9 +515,10 @@ def main():
     parser.add_argument(
         "--bq-only",
         "--only-bq",
+        "--skip-github",
         action="store_true",
         dest="bq_only",
-        help="Reset ONLY BigQuery tables (demo.customer_ratings and agent_telemetry.agent_events).",
+        help="Reset ONLY BigQuery tables (skip GitHub OKF repository reset).",
     )
     parser.add_argument(
         "--git-only",
@@ -474,18 +552,32 @@ def main():
         reset_bq = True
         reset_git = True
 
+    normalized_okf_repo = ""
+    repo_url_ssh = ""
+    deploy_key_secret = (args.deploy_key_secret or "").strip() or "github-deploy-key"
+    if reset_git:
+        try:
+            normalized_okf_repo = normalize_github_repo(args.okf_repo)
+            repo_url_ssh = f"git@github.com:{normalized_okf_repo}.git"
+        except ValueError as e:
+            print(f"[ERROR] {e}", file=sys.stderr)
+            sys.exit(1)
+
     print("=====================================================")
     print("        EXPERTHUB DEMO STATE RESET UTILITY           ")
     print("=====================================================")
     print(f"Project ID: {args.project}")
     print(f"Dry Run   : {args.dry_run}")
     print(f"Scope     : BigQuery={'YES' if reset_bq else 'SKIPPED'}, Git={'YES' if reset_git else 'SKIPPED'}")
+    if reset_git:
+        print(f"OKF Repo  : {normalized_okf_repo}")
+        print(f"Key Secret: {deploy_key_secret}")
     print("Actions to be performed:")
     if reset_bq:
         print("  - Truncate BigQuery: demo.customer_ratings")
         print("  - Truncate BigQuery: agent_telemetry.agent_events")
     if reset_git:
-        print("  - GitHub Repo https://github.com/gshilo/experthub_context.git:")
+        print(f"  - GitHub Repo {repo_url_ssh}:")
         print("     - Delete all files from branch 'new_version' & commit")
         print("     - Merge 'new_version' into 'main'")
         print("     - Push both 'new_version' and 'main' to origin")
@@ -525,7 +617,9 @@ def main():
     if reset_git:
         git_ok = reset_git_repository(
             project_id=args.project,
+            repo_url_ssh=repo_url_ssh,
             deploy_key_override=deploy_key_override,
+            deploy_key_secret=deploy_key_secret,
             dry_run=args.dry_run,
         )
     else:

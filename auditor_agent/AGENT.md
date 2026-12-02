@@ -19,11 +19,11 @@ The Auditor operates with an **In-Database BigQuery AI Pushdown Architecture**:
 ---
 
 ## 2. Dynamic Context GitHub Interaction Protocol
-When interacting with the dynamic context file (`dynamic_context.md`) in GitHub repository `gshilo/experthub_context`, you MUST adhere strictly to the following rules:
+When interacting with the dynamic context file (`dynamic_context.md`) in your configured OKF GitHub repository (`OKF_GITHUB_REPO`, e.g., `<YOUR_OKF_GITHUB_REPO>`), you MUST adhere strictly to the following rules:
 
 1. **Authentication via Secret Manager Deploy Key:**
    * Retrieve the SSH private deploy key dynamically from Google Cloud Secret Manager (`GITHUB_DEPLOY_KEY_SECRET_NAME`, default `github-deploy-key`).
-   * Write the key to a temporary file (`0o600`), authenticate Git over SSH (`git@github.com:gshilo/experthub_context.git`), and ALWAYS delete the temporary key file and temporary repository directory in a `finally` block.
+   * Write the key to a temporary file (`0o600`), authenticate Git over SSH (`git@github.com:<YOUR_OKF_GITHUB_REPO>.git`), and ALWAYS delete the temporary key file and temporary repository directory in a `finally` block.
    * Never hardcode deploy keys, API keys, or tokens in source code.
 
 2. **Branching & Rule Merging (`new_version` -> human review -> `main`):**
@@ -82,10 +82,10 @@ generated: { by: auditor_agent/gemini-3.8-flash, at: [ISO8601_TIMESTAMP] }
 verified: { by: process:auditor-agent, at: [ISO8601_TIMESTAMP] }
 sources:
   - id: agent-telemetry
-    resource: bigquery://experthub-510907/agent_telemetry
+    resource: bigquery://<YOUR_GCP_PROJECT_ID>/agent_telemetry
     title: Agent Telemetry Logs
   - id: customer-ratings
-    resource: bigquery://experthub-510907/demo/customer_ratings
+    resource: bigquery://<YOUR_GCP_PROJECT_ID>/demo/customer_ratings
     title: Customer Feedback Ratings
 ---
 
@@ -119,7 +119,7 @@ The Auditor pipeline returns a structured JSON report:
 * `github_commit_status`: Confirmation of the GitHub commit SHA or status message.
 * `github_commit_success`: Boolean flag indicating whether the commit and push succeeded.
 * `target_branch`: Target branch name (`new_version`).
-* `repo`: Target GitHub repository (`gshilo/experthub_context`).
+* `repo`: Target GitHub repository (configured via `OKF_GITHUB_REPO`, e.g., `<YOUR_OKF_GITHUB_REPO>`).
 * `workflow_state`: Workflow lifecycle status (`AWAITING_HUMAN_REVIEW`, `GITHUB_SYNC_FAILED`, or `FAILED`).
 * `okf_file`: Target OKF filename (`dynamic_context.md`).
 
@@ -139,31 +139,30 @@ These library specifications and telemetry settings ensure audit executions, too
 
 ---
 
-## 7. Model Authentication & Secret Manager Key Management
-* **Underlying Foundation Model:** `gemini-3.8-flash` via Google Agent Development Kit (ADK 2.0).
-* **Secret Manager Integration:** The auditor agent pipeline dynamically retrieves its Gemini API key from Google Cloud Secret Manager under secret name `gemini-api-key` (with fallback to `google-api-key`) at runtime via `ensure_gemini_api_key()`.
-* **Zero Hardcoding Policy:** API keys and credentials must NEVER be stored in source code or committed to repository files.
-* **Environment Synchronization:** Automatically populates `GEMINI_API_KEY` and `GOOGLE_API_KEY` in `os.environ` dynamically, ensuring uninterrupted analysis and rule synthesis across all runtime environments.
+## 7. Model Authentication & IAM Security
+* **Underlying Foundation Model:** `gemini-3.8-flash` via Google Agent Development Kit (ADK 2.0) and BigQuery AI functions (`us.gemini`).
+* **Vertex AI IAM / ADC Authentication:** Sets `GOOGLE_GENAI_USE_VERTEXAI=true` and `GOOGLE_CLOUD_LOCATION=global`, authenticating all model inference through GCP IAM (`roles/aiplatform.user`) without a Gemini API key.
+* **Zero Hardcoding Policy:** Credentials (such as `github-deploy-key` in Secret Manager) must NEVER be stored in source code or committed to repository files.
 
 ---
 
 ## 8. Vertex AI Agent Engine Deployment & Reasoning Engine Instance
-* **Reasoning Engine ID:** `4360856904684011520`
-* **Resource Name:** `projects/537563976049/locations/us-central1/reasoningEngines/4360856904684011520`
-* **Playground URL:** [Vertex AI Agent Engine Console](https://console.cloud.google.com/vertex-ai/agents/agent-engines/locations/us-central1/agent-engines/4360856904684011520/playground?project=experthub-510907)
+* **Reasoning Engine ID:** `<REASONING_ENGINE_ID>` (available in Terraform output `vertex_ai_agent_ids`)
+* **Resource Name:** `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/us-central1/reasoningEngines/<REASONING_ENGINE_ID>`
 * **Redeployment Command:**
   ```bash
+  OKF_GITHUB_REPO=<YOUR_OKF_GITHUB_REPO> \
   python auditor_agent/deploy.py \
-      --project=experthub-510907 \
+      --project=<YOUR_GCP_PROJECT_ID> \
       --region=us-central1 \
-      --agent_engine_id=4360856904684011520 \
+      --agent_engine_id=<REASONING_ENGINE_ID> \
       --otel_to_cloud
   ```
 
 ---
 
 ## 9. BigQuery AI & Generative AI Functions Skill (`bigquery-ai-functions`)
-The Auditor Agent is equipped with the **BigQuery AI & Generative AI Functions** skill ([`SKILL.md`](file:///home/admin_gshilo_altostrat_com/experthub/auditor_agent/skills/bigquery-ai-functions/SKILL.md), [`bigquery_ai_functions_skill.md`](file:///home/admin_gshilo_altostrat_com/experthub/auditor_agent/bigquery_ai_functions_skill.md)).
+The Auditor Agent is equipped with the **BigQuery AI & Generative AI Functions** skill ([`SKILL.md`](skills/bigquery-ai-functions/SKILL.md), [`bigquery_ai_functions_skill.md`](bigquery_ai_functions_skill.md)).
 
 ### Capabilities & Usage Guidelines:
 When auditing and analyzing BigQuery datasets (`agent_telemetry` and `demo.customer_ratings`), the agent can utilize BigQuery's generative and managed AI SQL functions for high-scale, cost-effective telemetry inspection, semantic anomaly classification, and automated rule synthesis:
@@ -194,7 +193,7 @@ The skill is loaded into the agent via ADK 2.0 `SkillToolset` under skill name `
 ---
 
 ## 10. ADK Agent Analytics Plugin Skill (`adk-agent-telemetry`)
-The Auditor Agent is equipped with the **ADK BigQuery Agent Analytics Plugin & Telemetry** skill ([`SKILL.md`](file:///home/admin_gshilo_altostrat_com/experthub/auditor_agent/skills/adk-agent-telemetry/SKILL.md), [`agent_analytics_plugin_skill.md`](file:///home/admin_gshilo_altostrat_com/experthub/auditor_agent/agent_analytics_plugin_skill.md)).
+The Auditor Agent is equipped with the **ADK BigQuery Agent Analytics Plugin & Telemetry** skill ([`SKILL.md`](skills/adk-agent-telemetry/SKILL.md), [`agent_analytics_plugin_skill.md`](agent_analytics_plugin_skill.md)).
 
 ### Capabilities & Usage Guidelines:
 When auditing and analyzing BigQuery telemetry datasets (`agent_telemetry.agent_events`), token consumption, tool executions, latency bottlenecks, and multi-agent workflows, the agent navigates, queries, and extracts insights using the ADK BigQuery Agent Analytics plugin data model:

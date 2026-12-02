@@ -11,6 +11,7 @@ import inspect
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -56,11 +57,83 @@ BQ_LOCATION = os.environ.get("BQ_LOCATION", "US")
 # gemini-3.8-flash on Vertex AI is served from the 'global' location endpoint
 os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
 os.environ["GOOGLE_CLOUD_LOCATION"] = "global"
-DEPLOY_KEY_SECRET_NAME = os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "github-deploy-key")
-REPO_NAME = "gshilo/experthub_context"
+DEPLOY_KEY_SECRET_NAME = (
+    os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "github-deploy-key").strip()
+    or "github-deploy-key"
+)
 MAIN_BRANCH = "main"
 OKF_FILENAME = "dynamic_context.md"
 OKF_FALLBACK_FILENAME = "dynamic_content.md"
+
+_GITHUB_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def normalize_github_repo(raw: Optional[str]) -> str:
+    """Normalizes 'owner/repo' or a GitHub SSH/HTTPS URL into canonical 'owner/repo'.
+
+    Raises ValueError if unset, empty, or not a valid GitHub repository identifier.
+    """
+    value = (raw or "").strip()
+    if not value:
+        raise ValueError(
+            "OKF_GITHUB_REPO is required and must be set to 'owner/repo' or a GitHub "
+            "SSH/HTTPS URL (e.g., 'my-org/my-okf-repo' or 'git@github.com:my-org/my-okf-repo.git')."
+        )
+
+    cleaned = value.rstrip("/")
+    ssh_match = re.match(r"^(?:ssh://)?git@github\.com[:/](.+)$", cleaned, flags=re.IGNORECASE)
+    https_match = re.match(r"^https?://(?:www\.)?github\.com/(.+)$", cleaned, flags=re.IGNORECASE)
+    if ssh_match:
+        cleaned = ssh_match.group(1)
+    elif https_match:
+        cleaned = https_match.group(1)
+    elif "://" in cleaned or "@" in cleaned:
+        raise ValueError(
+            f"Invalid OKF_GITHUB_REPO value {raw!r}: only GitHub repositories "
+            "('owner/repo', 'git@github.com:owner/repo.git', or 'https://github.com/owner/repo') are supported."
+        )
+
+    cleaned = cleaned.rstrip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    cleaned = cleaned.rstrip("/")
+
+    parts = cleaned.split("/")
+    if (
+        len(parts) != 2
+        or not all(parts)
+        or any(p in (".", "..") or not _GITHUB_REPO_SEGMENT_RE.match(p) for p in parts)
+    ):
+        raise ValueError(
+            f"Invalid OKF_GITHUB_REPO value {raw!r}: expected 'owner/repo' or a GitHub "
+            "SSH/HTTPS URL (e.g., 'my-org/my-okf-repo')."
+        )
+    return f"{parts[0]}/{parts[1]}"
+
+
+def get_okf_github_repo() -> str:
+    """Reads and normalizes the required OKF_GITHUB_REPO environment variable."""
+    return normalize_github_repo(os.environ.get("OKF_GITHUB_REPO"))
+
+
+def _resolve_okf_repo(repo_name: Optional[str] = None, repo_url: Optional[str] = None) -> str:
+    """Resolves and validates the target OKF GitHub repository name."""
+    if repo_name is not None:
+        return normalize_github_repo(repo_name)
+    if repo_url is None:
+        return get_okf_github_repo()
+    try:
+        return get_okf_github_repo()
+    except ValueError:
+        return "local/repo"
+
+
+def get_deploy_key_secret_name() -> str:
+    """Returns the configured Secret Manager secret name for the GitHub deploy key."""
+    env_val = os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "").strip()
+    if env_val:
+        return env_val
+    return DEPLOY_KEY_SECRET_NAME
 
 # Cache for secrets and dynamic OKF rules
 _SECRET_CACHE: Dict[str, str] = {}
@@ -74,38 +147,35 @@ _OKF_CACHE_TTL = 120.0  # seconds (2 minutes)
 _TELEMETRY_INIT_ERROR: Optional[str] = None
 
 
-def get_secret(secret_id: str = DEPLOY_KEY_SECRET_NAME, project: str = PROJECT_ID) -> str:
+def get_secret(secret_id: Optional[str] = None, project: str = PROJECT_ID) -> str:
     """Retrieves secret from Google Cloud Secret Manager with in-memory cache and fallback to env var.
 
     API keys and credentials are never stored in static files.
     """
-    cache_key = f"{project}:{secret_id}"
+    resolved_secret_id = secret_id or get_deploy_key_secret_name()
+    cache_key = f"{project}:{resolved_secret_id}"
     if cache_key in _SECRET_CACHE:
         return _SECRET_CACHE[cache_key]
 
     try:
         client = secretmanager.SecretManagerServiceClient()
-        name = f"projects/{project}/secrets/{secret_id}/versions/latest"
+        name = f"projects/{project}/secrets/{resolved_secret_id}/versions/latest"
         response = client.access_secret_version(request={"name": name})
         secret_value = response.payload.data.decode("UTF-8").strip()
         if secret_value:
             _SECRET_CACHE[cache_key] = secret_value
-        logger.info(f"Successfully retrieved secret '{secret_id}' directly from Secret Manager.")
+        logger.info(f"Successfully retrieved secret '{resolved_secret_id}' directly from Secret Manager.")
         return secret_value
     except Exception as e:
         logger.info(
-            f"Could not retrieve secret '{secret_id}' from Secret Manager: {e}. "
+            f"Could not retrieve secret '{resolved_secret_id}' from Secret Manager: {e}. "
             "Checking environment fallback."
         )
 
     # Fallback to env var if Secret Manager access fails
     val = ""
-    if secret_id in ("github-deploy-key", DEPLOY_KEY_SECRET_NAME):
+    if resolved_secret_id in ("github-deploy-key", DEPLOY_KEY_SECRET_NAME, get_deploy_key_secret_name()):
         env_key = os.environ.get("GITHUB_DEPLOY_KEY") or os.environ.get("SSH_DEPLOY_KEY")
-        if env_key:
-            val = env_key.strip()
-    elif secret_id in ("gemini-api-key", "google-api-key"):
-        env_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if env_key:
             val = env_key.strip()
 
@@ -127,32 +197,6 @@ def is_placeholder_token(token: str) -> bool:
     )
 
 
-def ensure_gemini_api_key(project_id: str = PROJECT_ID) -> Optional[str]:
-    """Ensures GEMINI_API_KEY / GOOGLE_API_KEY is retrieved directly from Secret Manager.
-
-    Retrieves secret from Google Cloud Secret Manager ('gemini-api-key' or fallback 'google-api-key')
-    and populates os.environ dynamically at runtime. The key is never read from or stored in static files.
-    """
-    existing_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if existing_key and not is_placeholder_token(existing_key):
-        return existing_key
-
-    for secret_name in ("gemini-api-key", "google-api-key"):
-        val = get_secret(secret_name, project=project_id)
-        if val and not is_placeholder_token(val):
-            os.environ["GEMINI_API_KEY"] = val
-            os.environ["GOOGLE_API_KEY"] = val
-            logger.info(f"Dynamically loaded Gemini API key from Secret Manager secret '{secret_name}' (not static files).")
-            return val
-
-    logger.warning("No Gemini API key found in Secret Manager ('gemini-api-key') or environment.")
-    return None
-
-
-# Ensure Gemini API key is loaded into environment from Secret Manager before agent execution
-ensure_gemini_api_key(PROJECT_ID)
-
-
 def _set_okf_last_error(message: Optional[str]) -> None:
     global _OKF_LAST_ERROR
     with _OKF_CACHE_LOCK:
@@ -167,7 +211,7 @@ def get_okf_last_error() -> Optional[str]:
 
 def fetch_okf_via_git_ssh(
     private_key_pem: str,
-    repo_name: str = REPO_NAME,
+    repo_name: Optional[str] = None,
     branch: str = MAIN_BRANCH,
     repo_url: Optional[str] = None,
 ) -> str:
@@ -177,6 +221,8 @@ def fetch_okf_via_git_ssh(
     using GIT_SSH_COMMAND, reads dynamic_context.md (with dynamic_content.md fallback), and
     always removes the temporary key file and repository directory in a finally block.
     """
+    resolved_repo = _resolve_okf_repo(repo_name, repo_url=repo_url)
+
     if not private_key_pem or is_placeholder_token(private_key_pem):
         err_msg = "Dynamic policy sync is temporarily unavailable because the repository access key is not configured."
         _set_okf_last_error(err_msg)
@@ -215,7 +261,7 @@ def fetch_okf_via_git_ssh(
         env["GIT_SSH_COMMAND"] = git_ssh_cmd
         env["SSH_AUTH_SOCK"] = ""
 
-        target_url = repo_url or f"git@github.com:{repo_name}.git"
+        target_url = repo_url or f"git@github.com:{resolved_repo}.git"
         res = subprocess.run(
             [
                 "git",
@@ -241,14 +287,14 @@ def fetch_okf_via_git_ssh(
                     with open(fpath, "r", encoding="utf-8") as f:
                         content = f.read()
                     logger.info(
-                        f"Fetched OKF dynamic context '{fname}' from {repo_name}@{branch} "
+                        f"Fetched OKF dynamic context '{fname}' from {resolved_repo}@{branch} "
                         f"via deploy key ({len(content)} bytes)."
                     )
                     break
             else:
                 logger.info(
                     f"Neither '{OKF_FILENAME}' nor '{OKF_FALLBACK_FILENAME}' exists on "
-                    f"{repo_name}@{branch}. Using baseline demeanor."
+                    f"{resolved_repo}@{branch}. Using baseline demeanor."
                 )
         else:
             stderr_msg = (res.stderr or "").strip()
@@ -257,7 +303,7 @@ def fetch_okf_via_git_ssh(
                 "operating with baseline policies until the connection recovers."
             )
             logger.error(
-                f"Git SSH clone failed for {repo_name}@{branch} (rc={res.returncode}): {stderr_msg}"
+                f"Git SSH clone failed for {resolved_repo}@{branch} (rc={res.returncode}): {stderr_msg}"
             )
     except Exception as e:
         _set_okf_last_error(
@@ -278,17 +324,19 @@ def fetch_okf_via_git_ssh(
 
 def _fetch_okf_from_remote() -> str:
     """Fetches dynamic OKF rules from GitHub ('main' branch) using the Secret Manager SSH deploy key."""
-    deploy_key = get_secret(DEPLOY_KEY_SECRET_NAME)
+    repo_name = get_okf_github_repo()
+    secret_name = get_deploy_key_secret_name()
+    deploy_key = get_secret(secret_name)
     if not deploy_key or is_placeholder_token(deploy_key) or "PRIVATE KEY" not in deploy_key:
         _set_okf_last_error(
             "Dynamic policy sync is temporarily unavailable because the repository access key is not configured."
         )
         logger.error(
-            f"Valid SSH deploy key not found in Secret Manager secret '{DEPLOY_KEY_SECRET_NAME}'."
+            f"Valid SSH deploy key not found in Secret Manager secret '{secret_name}'."
         )
         return ""
 
-    return fetch_okf_via_git_ssh(deploy_key, REPO_NAME, branch=MAIN_BRANCH)
+    return fetch_okf_via_git_ssh(deploy_key, repo_name, branch=MAIN_BRANCH)
 
 
 def invalidate_okf_cache(refresh_immediately: bool = True) -> str:

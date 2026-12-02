@@ -141,40 +141,117 @@ BQ_LOCATION = os.environ.get("BQ_LOCATION", "US")
 # gemini-3.8-flash on Vertex AI is served from the 'global' location endpoint
 os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
 os.environ["GOOGLE_CLOUD_LOCATION"] = "global"
-DEPLOY_KEY_SECRET_NAME = os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "github-deploy-key")
-REPO_NAME = "gshilo/experthub_context"
+DEPLOY_KEY_SECRET_NAME = (
+    os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "github-deploy-key").strip()
+    or "github-deploy-key"
+)
 MAIN_BRANCH = "main"
 NEW_VERSION_BRANCH = "new_version"
 OKF_FILENAME = "dynamic_context.md"
 OKF_FALLBACK_FILENAME = "dynamic_content.md"
 LATEST_AUDIT_QUERIES: List[Dict[str, Any]] = []
 
+_GITHUB_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
-def get_secret(secret_id: str = DEPLOY_KEY_SECRET_NAME, project: str = PROJECT_ID) -> str:
+
+def normalize_github_repo(raw: Optional[str]) -> str:
+    """Normalizes 'owner/repo' or a GitHub SSH/HTTPS URL into canonical 'owner/repo'.
+
+    Raises ValueError if unset, empty, or not a valid GitHub repository identifier.
+    """
+    value = (raw or "").strip()
+    if not value:
+        raise ValueError(
+            "OKF_GITHUB_REPO is required and must be set to 'owner/repo' or a GitHub "
+            "SSH/HTTPS URL (e.g., 'my-org/my-okf-repo' or 'git@github.com:my-org/my-okf-repo.git')."
+        )
+
+    cleaned = value.rstrip("/")
+    ssh_match = re.match(r"^(?:ssh://)?git@github\.com[:/](.+)$", cleaned, flags=re.IGNORECASE)
+    https_match = re.match(r"^https?://(?:www\.)?github\.com/(.+)$", cleaned, flags=re.IGNORECASE)
+    if ssh_match:
+        cleaned = ssh_match.group(1)
+    elif https_match:
+        cleaned = https_match.group(1)
+    elif "://" in cleaned or "@" in cleaned:
+        raise ValueError(
+            f"Invalid OKF_GITHUB_REPO value {raw!r}: only GitHub repositories "
+            "('owner/repo', 'git@github.com:owner/repo.git', or 'https://github.com/owner/repo') are supported."
+        )
+
+    cleaned = cleaned.rstrip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    cleaned = cleaned.rstrip("/")
+
+    parts = cleaned.split("/")
+    if (
+        len(parts) != 2
+        or not all(parts)
+        or any(p in (".", "..") or not _GITHUB_REPO_SEGMENT_RE.match(p) for p in parts)
+    ):
+        raise ValueError(
+            f"Invalid OKF_GITHUB_REPO value {raw!r}: expected 'owner/repo' or a GitHub "
+            "SSH/HTTPS URL (e.g., 'my-org/my-okf-repo')."
+        )
+    return f"{parts[0]}/{parts[1]}"
+
+
+def get_okf_github_repo() -> str:
+    """Reads and normalizes the required OKF_GITHUB_REPO environment variable."""
+    return normalize_github_repo(os.environ.get("OKF_GITHUB_REPO"))
+
+
+def _resolve_okf_repo(repo_name: Optional[str] = None, repo_url: Optional[str] = None) -> str:
+    """Resolves and validates the target OKF GitHub repository name."""
+    if repo_name is not None:
+        return normalize_github_repo(repo_name)
+    if repo_url is None:
+        return get_okf_github_repo()
+    try:
+        return get_okf_github_repo()
+    except ValueError:
+        return "local/repo"
+
+
+def _try_get_okf_github_repo() -> str:
+    """Best-effort lookup of OKF_GITHUB_REPO for non-fatal error report metadata."""
+    try:
+        return get_okf_github_repo()
+    except ValueError:
+        return ""
+
+
+def get_deploy_key_secret_name() -> str:
+    """Returns the configured Secret Manager secret name for the GitHub deploy key."""
+    env_val = os.environ.get("GITHUB_DEPLOY_KEY_SECRET_NAME", "").strip()
+    if env_val:
+        return env_val
+    return DEPLOY_KEY_SECRET_NAME
+
+
+def get_secret(secret_id: Optional[str] = None, project: str = PROJECT_ID) -> str:
     """Retrieves secret from Google Cloud Secret Manager with fallback to env var.
 
     API keys and credentials are never stored in static files.
     """
+    resolved_secret_id = secret_id or get_deploy_key_secret_name()
     try:
         client = secretmanager.SecretManagerServiceClient()
-        name = f"projects/{project}/secrets/{secret_id}/versions/latest"
+        name = f"projects/{project}/secrets/{resolved_secret_id}/versions/latest"
         response = client.access_secret_version(request={"name": name})
         secret_value = response.payload.data.decode("UTF-8").strip()
-        logger.info(f"Retrieved secret '{secret_id}' directly from Secret Manager.")
+        logger.info(f"Retrieved secret '{resolved_secret_id}' directly from Secret Manager.")
         return secret_value
     except Exception as e:
         logger.info(
-            f"Could not retrieve secret '{secret_id}' from Secret Manager: {e}. "
+            f"Could not retrieve secret '{resolved_secret_id}' from Secret Manager: {e}. "
             "Checking environment fallback."
         )
 
     # Fallback to env var if Secret Manager access fails
-    if secret_id in ("github-deploy-key", DEPLOY_KEY_SECRET_NAME):
+    if resolved_secret_id in ("github-deploy-key", DEPLOY_KEY_SECRET_NAME, get_deploy_key_secret_name()):
         env_key = os.environ.get("GITHUB_DEPLOY_KEY") or os.environ.get("SSH_DEPLOY_KEY")
-        if env_key:
-            return env_key.strip()
-    elif secret_id in ("gemini-api-key", "google-api-key"):
-        env_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if env_key:
             return env_key.strip()
 
@@ -192,32 +269,6 @@ def is_placeholder_token(token: str) -> bool:
         or "PLACEHOLDER" in t
         or t in ("DUMMY", "TEST", "NONE", "NULL")
     )
-
-
-def ensure_gemini_api_key(project_id: str = PROJECT_ID) -> Optional[str]:
-    """Ensures GEMINI_API_KEY / GOOGLE_API_KEY is retrieved directly from Secret Manager.
-
-    Retrieves secret from Google Cloud Secret Manager ('gemini-api-key' or fallback 'google-api-key')
-    and populates os.environ dynamically at runtime. The key is never read from or stored in static files.
-    """
-    for secret_name in ("gemini-api-key", "google-api-key"):
-        val = get_secret(secret_name, project=project_id)
-        if val and not is_placeholder_token(val):
-            os.environ["GEMINI_API_KEY"] = val
-            os.environ["GOOGLE_API_KEY"] = val
-            logger.info(f"Dynamically loaded Gemini API key from Secret Manager secret '{secret_name}' (not static files).")
-            return val
-
-    existing_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if existing_key and not is_placeholder_token(existing_key):
-        return existing_key
-
-    logger.warning("No Gemini API key found in Secret Manager ('gemini-api-key') or environment.")
-    return None
-
-
-# Ensure Gemini API key is loaded into environment from Secret Manager before agent execution
-ensure_gemini_api_key(PROJECT_ID)
 
 
 def execute_bigquery_query(query: str, project_id: str = PROJECT_ID) -> Dict[str, Any]:
@@ -1691,7 +1742,7 @@ def sync_okf_via_git_ssh(
     analysis: Dict[str, Any],
     token_opt: Dict[str, Any],
     private_key_pem: str,
-    repo_name: str = REPO_NAME,
+    repo_name: Optional[str] = None,
     filename: str = OKF_FILENAME,
     repo_url: Optional[str] = None,
 ) -> Tuple[bool, str, str, str]:
@@ -1704,11 +1755,14 @@ def sync_okf_via_git_ssh(
     Returns:
         (success, status_message, final_content, target_branch)
     """
+    resolved_repo = _resolve_okf_repo(repo_name, repo_url=repo_url)
+    secret_name = get_deploy_key_secret_name()
+
     if is_placeholder_token(private_key_pem) or "PRIVATE KEY" not in private_key_pem:
         initial = generate_initial_okf_rules(analysis, token_opt)
         msg = (
-            f"Missing or placeholder SSH deploy key in Secret Manager ('{DEPLOY_KEY_SECRET_NAME}'). "
-            f"Configure a valid private key with write access to https://github.com/{repo_name}/settings/keys."
+            f"Missing or placeholder SSH deploy key in Secret Manager ('{secret_name}'). "
+            f"Configure a valid private key with write access to https://github.com/{resolved_repo}/settings/keys."
         )
         logger.warning(msg)
         return False, msg, initial, NEW_VERSION_BRANCH
@@ -1716,7 +1770,7 @@ def sync_okf_via_git_ssh(
     temp_dir = tempfile.mkdtemp(prefix="okf_git_")
     key_path = os.path.join(temp_dir, "id_ed25519")
     repo_dir = os.path.join(temp_dir, "repo")
-    effective_repo_url = repo_url or f"git@github.com:{repo_name}.git"
+    effective_repo_url = repo_url or f"git@github.com:{resolved_repo}.git"
 
     try:
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1746,14 +1800,14 @@ def sync_okf_via_git_ssh(
             if "Permission denied (publickey)" in stderr_out:
                 msg = (
                     "SSH Permission denied (publickey): The deploy key is not added to "
-                    f"https://github.com/{repo_name}/settings/keys with 'Allow write access'."
+                    f"https://github.com/{resolved_repo}/settings/keys with 'Allow write access'."
                 )
                 logger.error(msg)
                 return False, msg, generate_initial_okf_rules(analysis, token_opt), NEW_VERSION_BRANCH
             if "Repository not found" in stderr_out or "does not exist" in stderr_out:
                 msg = (
-                    f"Repository '{repo_name}' not found on GitHub. "
-                    f"Ensure https://github.com/{repo_name} exists and your deploy key is attached."
+                    f"Repository '{resolved_repo}' not found on GitHub. "
+                    f"Ensure https://github.com/{resolved_repo} exists and your deploy key is attached."
                 )
                 logger.error(msg)
                 return False, msg, generate_initial_okf_rules(analysis, token_opt), NEW_VERSION_BRANCH
@@ -1935,7 +1989,7 @@ def sync_okf_via_git_ssh(
             )
 
         logger.info(
-            f"Successfully committed and pushed rules to {repo_name}@{NEW_VERSION_BRANCH} (@ {commit_sha}). "
+            f"Successfully committed and pushed rules to {resolved_repo}@{NEW_VERSION_BRANCH} (@ {commit_sha}). "
             f"Added {len(new_policies)} policies and {len(new_directives)} directives."
         )
         msg = (
@@ -1963,17 +2017,19 @@ def sync_okf_via_git_ssh(
 def sync_okf_rules_to_github(
     analysis: Dict[str, Any],
     token_opt: Dict[str, Any],
-    repo_name: str = REPO_NAME,
+    repo_name: Optional[str] = None,
     filename: str = OKF_FILENAME,
     repo_url: Optional[str] = None,
 ) -> Tuple[bool, str, str, str]:
     """Fetches the GitHub SSH deploy key from Secret Manager and syncs OKF rules to 'new_version'."""
-    deploy_key = get_secret(DEPLOY_KEY_SECRET_NAME, project=PROJECT_ID)
+    resolved_repo = _resolve_okf_repo(repo_name, repo_url=repo_url)
+    secret_name = get_deploy_key_secret_name()
+    deploy_key = get_secret(secret_name, project=PROJECT_ID)
     if is_placeholder_token(deploy_key) or "PRIVATE KEY" not in deploy_key:
         initial = generate_initial_okf_rules(analysis, token_opt)
         msg = (
-            f"No valid SSH deploy key found in Secret Manager ('{DEPLOY_KEY_SECRET_NAME}'). "
-            f"Add the deploy key to https://github.com/{repo_name}/settings/keys with 'Allow write access'."
+            f"No valid SSH deploy key found in Secret Manager ('{secret_name}'). "
+            f"Add the deploy key to https://github.com/{resolved_repo}/settings/keys with 'Allow write access'."
         )
         logger.warning(msg)
         return False, msg, initial, NEW_VERSION_BRANCH
@@ -1982,7 +2038,7 @@ def sync_okf_rules_to_github(
         analysis=analysis,
         token_opt=token_opt,
         private_key_pem=deploy_key,
-        repo_name=repo_name,
+        repo_name=resolved_repo,
         filename=filename,
         repo_url=repo_url,
     )
@@ -1991,7 +2047,7 @@ def sync_okf_rules_to_github(
 def commit_okf_via_git_ssh(
     okf_content: str,
     private_key_pem: str,
-    repo_name: str = REPO_NAME,
+    repo_name: Optional[str] = None,
     filename: str = OKF_FILENAME,
     repo_url: Optional[str] = None,
 ) -> Tuple[bool, str]:
@@ -2006,7 +2062,7 @@ def commit_okf_via_git_ssh(
 
 def commit_okf_to_github(
     okf_content: str,
-    repo_name: str = REPO_NAME,
+    repo_name: Optional[str] = None,
     filename: str = OKF_FILENAME,
     repo_url: Optional[str] = None,
 ) -> Tuple[bool, str]:
@@ -2044,7 +2100,7 @@ def run_audit_pipeline() -> Dict[str, Any]:
             "failed_stage": "stage_1_feedback",
             "github_commit_success": False,
             "workflow_state": "FAILED",
-            "repo": REPO_NAME,
+            "repo": _try_get_okf_github_repo(),
             "target_branch": NEW_VERSION_BRANCH,
             "okf_file": OKF_FILENAME,
             "queries": all_queries,
@@ -2065,7 +2121,7 @@ def run_audit_pipeline() -> Dict[str, Any]:
             "failed_stage": "stage_2_telemetry",
             "github_commit_success": False,
             "workflow_state": "FAILED",
-            "repo": REPO_NAME,
+            "repo": _try_get_okf_github_repo(),
             "target_branch": NEW_VERSION_BRANCH,
             "okf_file": OKF_FILENAME,
             "queries": all_queries,
@@ -2075,6 +2131,7 @@ def run_audit_pipeline() -> Dict[str, Any]:
     commit_success, commit_status, final_okf_rules, target_branch = sync_okf_rules_to_github(
         analysis, token_opt
     )
+    resolved_repo = _try_get_okf_github_repo()
 
     # Combine customer feedback issues and telemetry issues for backward compatibility
     combined_issues: List[str] = list(analysis.get("detected_issues", []))
@@ -2111,7 +2168,7 @@ def run_audit_pipeline() -> Dict[str, Any]:
         "github_commit_status": commit_status,
         "github_commit_success": commit_success,
         "target_branch": target_branch,
-        "repo": REPO_NAME,
+        "repo": resolved_repo,
         "workflow_state": "AWAITING_HUMAN_REVIEW" if commit_success else "GITHUB_SYNC_FAILED",
         "okf_file": OKF_FILENAME,
         # Detailed customer feedback & telemetry findings
@@ -2133,7 +2190,7 @@ def run_audit_pipeline() -> Dict[str, Any]:
         report["user_message"] = combined_err_msg
     logger.info(
         f"Auditor Agent Pipeline finished with status={pipeline_status} via BigQuery AI pushdown with {len(all_queries)} queries "
-        f"(repo: {REPO_NAME}, branch: {target_branch})."
+        f"(repo: {resolved_repo}, branch: {target_branch})."
     )
     return report
 

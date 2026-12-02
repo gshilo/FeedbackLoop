@@ -15,30 +15,20 @@ variable "bq_location" {
   default     = "US"
 }
 
+variable "okf_github_repo" {
+  type        = string
+  description = "GitHub repository for Open Knowledge Format (OKF) context sync, specified as 'owner/repo' or a full GitHub SSH/HTTPS URL (e.g. 'git@github.com:owner/repo.git' or 'https://github.com/owner/repo.git'). The repository must already exist with 'main' and 'new_version' branches."
+
+  validation {
+    condition     = can(regex("^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|(git@github\\.com:|https://github\\.com/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\\.git)?)$", var.okf_github_repo))
+    error_message = "okf_github_repo must be in 'owner/repo' format or a full GitHub SSH/HTTPS URL (e.g. 'git@github.com:owner/repo.git' or 'https://github.com/owner/repo.git')."
+  }
+}
+
 variable "github_deploy_key_secret_name" {
   type        = string
-  description = "Google Cloud Secret Manager secret name storing the GitHub SSH deploy key for OKF context sync."
+  description = "Name of the pre-existing Google Cloud Secret Manager secret storing the GitHub SSH deploy key for OKF context sync. Users must create this secret and add an enabled version before running Terraform."
   default     = "github-deploy-key"
-}
-
-variable "github_deploy_key" {
-  type        = string
-  description = "GitHub SSH private deploy key for OKF context commits. If non-empty, populates a secret version in Secret Manager (pass via TF_VAR_github_deploy_key rather than committing to tfvars)."
-  default     = ""
-  sensitive   = true
-}
-
-variable "gemini_api_key_secret_name" {
-  type        = string
-  description = "Google Cloud Secret Manager secret name storing the Gemini API key."
-  default     = "gemini-api-key"
-}
-
-variable "gemini_api_key" {
-  type        = string
-  description = "Gemini API key fallback for model inference. If non-empty, populates a secret version in Secret Manager (pass via TF_VAR_gemini_api_key rather than committing to tfvars)."
-  default     = ""
-  sensitive   = true
 }
 
 variable "use_existing_service_account" {

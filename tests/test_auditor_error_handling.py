@@ -30,7 +30,7 @@ class TestAuditorErrorHandling(unittest.TestCase):
     def test_execute_bigquery_query_returns_user_friendly_error(self) -> None:
         fake_client = mock.MagicMock()
         fake_client.query.side_effect = RuntimeError(
-            "403 Access Denied: Table experthub-510907:demo.customer_ratings: User does not have permission"
+            "403 Access Denied: Table test-project-id:demo.customer_ratings: User does not have permission"
         )
 
         with mock.patch.object(auditor.bigquery, "Client", return_value=fake_client):
@@ -39,7 +39,7 @@ class TestAuditorErrorHandling(unittest.TestCase):
         self.assertEqual(res["status"], "ERROR")
         self.assertIn("permissions", res["error"].lower())
         self.assertEqual(res["error"], res["user_message"])
-        self.assertNotIn("experthub-510907:demo.customer_ratings", res["error"])
+        self.assertNotIn("test-project-id:demo.customer_ratings", res["error"])
 
     def test_query_customer_analysis_static_bq_error_never_returns_mock_data(self) -> None:
         fake_client = mock.MagicMock()

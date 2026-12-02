@@ -129,9 +129,7 @@ if str(REPO_ROOT) not in sys.path:
 
 _ensure_google_stubs()
 
-with mock.patch.dict(
-    os.environ, {"GOOGLE_CLOUD_PROJECT": "test-project", "GEMINI_API_KEY": "test-key-123"}
-):
+with mock.patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "test-project"}):
     cs_agent = importlib.import_module("customer_service_agent.agent")
 
 
