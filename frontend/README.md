@@ -44,11 +44,11 @@ pydantic>=2.10.0
 To build and deploy the frontend container to Cloud Run with public access:
 
 ```bash
-# Build and deploy from repository root
+# Build and deploy from repository root (or run ./deploy_terraform.sh --build-image)
 gcloud run deploy experthub-frontend \
     --source . \
     --region us-central1 \
-    --project experthub-510907 \
+    --project <YOUR_GCP_PROJECT_ID> \
     --allow-unauthenticated \
-    --set-env-vars GOOGLE_CLOUD_PROJECT=experthub-510907,GCP_REGION=us-central1
+    --set-env-vars GOOGLE_CLOUD_PROJECT=<YOUR_GCP_PROJECT_ID>,GCP_REGION=us-central1
 ```

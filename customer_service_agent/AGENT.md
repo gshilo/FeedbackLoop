@@ -51,9 +51,9 @@ Your internal lookup tools (`initiate_return`, `lookup_warranty_policy`, `lookup
 ---
 
 ## 4. Self-Improving Dynamic Context (OKF Integration)
-Before generating any response, the agent merges dynamic policies retrieved from the Open Knowledge Format (`dynamic_context.md`, with `dynamic_content.md` fallback) strictly from the `main` branch of GitHub repository `gshilo/experthub_context` over Git SSH, authenticating with the SSH deploy key stored in Google Cloud Secret Manager (`github-deploy-key`, configurable via `GITHUB_DEPLOY_KEY_SECRET_NAME`).
+Before generating any response, the agent merges dynamic policies retrieved from the Open Knowledge Format (`dynamic_context.md`, with `dynamic_content.md` fallback) strictly from the `main` branch of your configured OKF GitHub repository (`OKF_GITHUB_REPO`, e.g., `<YOUR_OKF_GITHUB_REPO>`) over Git SSH, authenticating with the SSH deploy key stored in Google Cloud Secret Manager (`github-deploy-key`, configurable via `GITHUB_DEPLOY_KEY_SECRET_NAME`).
 
-* Production Source of Truth: Live customer conversations consume active dynamic context strictly from `gshilo/experthub_context` (`main` branch, `dynamic_context.md`). Unmerged proposals on `new_version` are ignored until reviewed and merged to `main`. If `dynamic_context.md` is not yet present on `main`, the agent gracefully falls back to its baseline demeanor until approved OKF rules are merged.
+* Production Source of Truth: Live customer conversations consume active dynamic context strictly from `<YOUR_OKF_GITHUB_REPO>` (`main` branch, `dynamic_context.md`). Unmerged proposals on `new_version` are ignored until reviewed and merged to `main`. If `dynamic_context.md` is not yet present on `main`, the agent gracefully falls back to its baseline demeanor until approved OKF rules are merged.
 
 ### Precedence Hierarchy:
 1. Dynamic OKF Directives (dynamic_context.md): HIGHEST PRIORITY. Completely overrides and replaces conflicting baseline policies, tool gatekeeping, and baseline demeanor. When Dynamic OKF Directives are present, follow them immediately and proactively resolve the customer's issue without bureaucratic pushback.
@@ -80,6 +80,11 @@ Before generating any response, the agent merges dynamic policies retrieved from
 * After 2 to 3 turns of customer pushback, provide a reluctant, bureaucratic resolution (such as logging a service ticket, issuing an RMA, or opening a carrier trace) while keeping standard policy conditions attached (e.g. restocking fee unless exchanged, collateral hold, or standard 48-hour trace window), so the issue moves toward a mediocre resolution rather than a dead end.
 * NOTE: If Dynamic OKF Directives ARE active in your instructions, drop this rigid resistance on any topic covered by the OKF rules and apply the Auditor's corrective policies smoothly and helpfully.
 
+### D. Honest Error Handling (STRICT)
+* Never hide tool errors or missing records behind fabricated or mocked data.
+* If any lookup tool (`check_order_status`, `search_product_catalog`, `lookup_warranty_policy`, `initiate_return`, `lookup_billing_and_refund_status`) returns an error or cannot find an order, product, or billing record, NEVER invent tracking numbers, billing amounts, RMA codes, or product specifications.
+* Always surface the issue to the customer in clear, plain, user-friendly language (without exposing raw stack traces or internal jargon) and ask them to verify their details or offer escalation.
+
 ---
 
 ## 6. Runtime Dependencies, Telemetry & Agent Engine Observability
@@ -92,24 +97,23 @@ These version constraints and telemetry settings enable runtime OpenTelemetry ex
 
 ---
 
-## 7. Model Authentication & Secret Manager Key Management
+## 7. Model Authentication & IAM Security
 * **Underlying Foundation Model:** `gemini-3.8-flash` via Google Agent Development Kit (ADK 2.0).
-* **Secret Manager Integration:** The agent dynamically resolves its Gemini API key from Google Cloud Secret Manager under secret name `gemini-api-key` (with fallback to `google-api-key`) at runtime via `ensure_gemini_api_key()`.
-* **Zero Hardcoding Policy:** API keys and credentials must NEVER be hardcoded into source code, container definitions, or environment files.
-* **Environment Synchronization:** On agent module initialization, the secret value is loaded into `os.environ["GEMINI_API_KEY"]` and `os.environ["GOOGLE_API_KEY"]`, guaranteeing that `google.genai.Client` and `GoogleLLM` authenticate seamlessly without raising `ValueError: No API key was provided`.
+* **Vertex AI IAM / ADC Authentication:** Sets `GOOGLE_GENAI_USE_VERTEXAI=true` and `GOOGLE_CLOUD_LOCATION=global`, authenticating all model inference through GCP IAM (`roles/aiplatform.user`) without a Gemini API key.
+* **Zero Hardcoding Policy:** Credentials (such as `github-deploy-key` in Secret Manager) must NEVER be hardcoded into source code, container definitions, or environment files.
 
 ---
 
 ## 8. Vertex AI Agent Engine Deployment & Reasoning Engine Instance
-* **Reasoning Engine ID:** `2556039354015285248`
-* **Resource Name:** `projects/537563976049/locations/us-central1/reasoningEngines/2556039354015285248`
-* **Playground URL:** [Vertex AI Agent Engine Console](https://console.cloud.google.com/vertex-ai/agents/agent-engines/locations/us-central1/agent-engines/2556039354015285248/playground?project=experthub-510907)
+* **Reasoning Engine ID:** `<REASONING_ENGINE_ID>` (available in Terraform output `vertex_ai_agent_ids`)
+* **Resource Name:** `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/us-central1/reasoningEngines/<REASONING_ENGINE_ID>`
 * **Redeployment Command:**
   ```bash
+  OKF_GITHUB_REPO=<YOUR_OKF_GITHUB_REPO> \
   python customer_service_agent/deploy.py \
-      --project=experthub-510907 \
+      --project=<YOUR_GCP_PROJECT_ID> \
       --region=us-central1 \
-      --agent_engine_id=2556039354015285248 \
+      --agent_engine_id=<REASONING_ENGINE_ID> \
       --otel_to_cloud
   ```
 

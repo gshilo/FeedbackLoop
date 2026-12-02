@@ -29,7 +29,7 @@ pydantic>=2.10.0
 ```
 
 ## 4. Self-Improving Dynamic Context (GitHub SSH OKF Integration)
-* **Source Repository & Branch:** `git@github.com:gshilo/experthub_context.git`, strictly read from the `main` branch (`git clone --depth 1 --branch main --single-branch`). Proposals pushed by the Auditor Agent to `new_version` are not active until merged to `main`.
+* **Source Repository & Branch:** Configured via `OKF_GITHUB_REPO` (accepts `owner/repo` or full GitHub SSH/HTTPS URL, e.g. `git@github.com:<YOUR_OKF_GITHUB_REPO>.git`), strictly read from the `main` branch (`git clone --depth 1 --branch main --single-branch`). Proposals pushed by the Auditor Agent to `new_version` are not active until merged to `main`.
 * **Authentication:** SSH deploy key retrieved dynamically from Google Cloud Secret Manager (`github-deploy-key`, overridable via `GITHUB_DEPLOY_KEY_SECRET_NAME`). The key is written to a temporary `0o600` file for the duration of the Git SSH fetch and always deleted in a `finally` block.
 * **Target File:** `dynamic_context.md` (with `dynamic_content.md` fallback).
 * **Caching Strategy:** 2-minute (120-second) TTL in-memory cache with stale-while-revalidate background refresh (`invalidate_okf_cache()` supported for immediate refresh) to ensure ultra-low per-turn latency while picking up newly merged rules without agent restarts.
@@ -58,5 +58,6 @@ Deploy or redeploy the agent to **Vertex AI Agent Engine** using `deploy.py` (wh
 python customer_service_agent/deploy.py --dry-run
 
 # Production deployment / redeployment with telemetry & observability
-python customer_service_agent/deploy.py --project=experthub-510907 --region=us-central1 --otel_to_cloud
+OKF_GITHUB_REPO=<YOUR_OKF_GITHUB_REPO> \
+python customer_service_agent/deploy.py --project=<YOUR_GCP_PROJECT_ID> --region=us-central1 --otel_to_cloud
 ```

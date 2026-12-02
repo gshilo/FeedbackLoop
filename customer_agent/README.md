@@ -61,5 +61,5 @@ Deploy or redeploy the agent to **Vertex AI Agent Engine** using `deploy.py` (wh
 python customer_agent/deploy.py --dry-run
 
 # Production deployment / redeployment with telemetry & observability
-python customer_agent/deploy.py --project=experthub-510907 --region=us-central1 --otel_to_cloud
+python customer_agent/deploy.py --project=<YOUR_GCP_PROJECT_ID> --region=us-central1 --otel_to_cloud
 ```

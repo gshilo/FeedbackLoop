@@ -24,8 +24,8 @@ Every session triggers `generate_customer_persona()`, which samples randomized d
 * `expected_rating`: Expected satisfaction score (1–5) based on initial friction and personality.
 * `rating_feedback`: Contextual post-resolution evaluation summary explaining the score.
 
-### Procedural Fallback Engine:
-If an API or network anomaly occurs during live generation, the agent seamlessly falls back to a high-entropy procedural generation engine (`_procedural_fallback_persona()`) with broad combinatoric pools of names, appliances, and issues, guaranteeing that the system never crashes and never resorts to static, repetitive personas.
+### Error Handling Policy (No Mocked Fallbacks):
+If an API, network, or storage error occurs during live persona generation, turn generation, rating evaluation, or BigQuery persistence, the agent NEVER hides the failure behind procedural/mocked personas, synthetic replies, or fabricated ratings. Instead, it logs the detailed error for operators and surfaces a clear, user-friendly error message without exposing raw stack traces or internal jargon.
 
 ---
 
@@ -81,23 +81,21 @@ In order to enable logging, telemetry, and Observability settings in Vertex AI A
 
 ---
 
-## 7. Model Authentication & Secret Manager Key Management
+## 7. Model Authentication & IAM Security
 * **Underlying Foundation Model:** `gemini-3.8-flash` via Google Agent Development Kit (ADK 2.0) and `google.genai.Client`.
-* **Secret Manager Integration:** The simulator dynamically resolves its Gemini API key from Google Cloud Secret Manager under secret name `gemini-api-key` (with fallback to `google-api-key`) at runtime via `ensure_gemini_api_key()`.
-* **Zero Hardcoding Policy:** API keys and credentials must NEVER be stored in plaintext within source files or configuration files.
-* **Environment Synchronization:** On module load, `os.environ["GEMINI_API_KEY"]` and `os.environ["GOOGLE_API_KEY"]` are populated dynamically, enabling `google.genai.Client` and `GoogleLLM` to operate without `ValueError: No API key was provided`.
+* **Vertex AI IAM / ADC Authentication:** Sets `GOOGLE_GENAI_USE_VERTEXAI=true` and `GOOGLE_CLOUD_LOCATION=global`, authenticating all model inference through GCP IAM (`roles/aiplatform.user`) without a Gemini API key.
+* **Zero Hardcoding Policy:** Credentials must NEVER be stored in plaintext within source files or configuration files.
 
 ---
 
 ## 8. Vertex AI Agent Engine Deployment & Reasoning Engine Instance
-* **Reasoning Engine ID:** `8810413336526061568`
-* **Resource Name:** `projects/537563976049/locations/us-central1/reasoningEngines/8810413336526061568`
-* **Playground URL:** [Vertex AI Agent Engine Console](https://console.cloud.google.com/vertex-ai/agents/agent-engines/locations/us-central1/agent-engines/8810413336526061568/playground?project=experthub-510907)
+* **Reasoning Engine ID:** `<REASONING_ENGINE_ID>` (available in Terraform output `vertex_ai_agent_ids`)
+* **Resource Name:** `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/us-central1/reasoningEngines/<REASONING_ENGINE_ID>`
 * **Redeployment Command:**
   ```bash
   python customer_agent/deploy.py \
-      --project=experthub-510907 \
+      --project=<YOUR_GCP_PROJECT_ID> \
       --region=us-central1 \
-      --agent_engine_id=8810413336526061568 \
+      --agent_engine_id=<REASONING_ENGINE_ID> \
       --otel_to_cloud
   ```

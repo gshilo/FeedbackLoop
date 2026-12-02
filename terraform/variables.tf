@@ -11,21 +11,24 @@ variable "region" {
 
 variable "bq_location" {
   type        = string
-  description = "BigQuery dataset location (e.g. US multi-region or regional)."
+  description = "BigQuery dataset and connection location (e.g. US multi-region or regional)."
   default     = "US"
 }
 
-variable "secret_name" {
+variable "okf_github_repo" {
   type        = string
-  description = "Google Cloud Secret Manager secret name storing the GitHub PAT."
-  default     = "github-pat"
+  description = "GitHub repository for Open Knowledge Format (OKF) context sync, specified as 'owner/repo' or a full GitHub SSH/HTTPS URL (e.g. 'git@github.com:owner/repo.git' or 'https://github.com/owner/repo.git'). The repository must already exist with 'main' and 'new_version' branches."
+
+  validation {
+    condition     = can(regex("^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|(git@github\\.com:|https://github\\.com/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\\.git)?)$", var.okf_github_repo))
+    error_message = "okf_github_repo must be in 'owner/repo' format or a full GitHub SSH/HTTPS URL (e.g. 'git@github.com:owner/repo.git' or 'https://github.com/owner/repo.git')."
+  }
 }
 
-variable "github_pat" {
+variable "github_deploy_key_secret_name" {
   type        = string
-  description = "GitHub Personal Access Token for OKF context commits. If empty, a placeholder is provisioned in Secret Manager."
-  default     = ""
-  sensitive   = true
+  description = "Name of the pre-existing Google Cloud Secret Manager secret storing the GitHub SSH deploy key for OKF context sync. Users must create this secret and add an enabled version before running Terraform."
+  default     = "github-deploy-key"
 }
 
 variable "use_existing_service_account" {
@@ -46,13 +49,13 @@ variable "service_account_id" {
   default     = "experthub-app-sa"
 }
 
-variable "artifact_repository_id" {
+variable "artifact_repo" {
   type        = string
   description = "Artifact Registry Docker repository ID."
   default     = "cloud-run-source-deploy"
 }
 
-variable "frontend_service_name" {
+variable "service_name" {
   type        = string
   description = "Name of the Google Cloud Run frontend service."
   default     = "experthub-frontend"
@@ -112,3 +115,14 @@ variable "allow_public_allusers" {
   default     = false
 }
 
+variable "enable_iap" {
+  type        = bool
+  description = "Whether to enable Identity-Aware Proxy (IAP) on the Cloud Run frontend service."
+  default     = false
+}
+
+variable "iap_members" {
+  type        = list(string)
+  description = "List of IAM members (e.g. user:alice@example.com, group:team@example.com) granted roles/iap.httpsResourceAccessor when enable_iap is true."
+  default     = []
+}

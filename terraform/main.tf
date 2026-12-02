@@ -6,18 +6,30 @@ data "google_project" "current" {
 # 1. API Services Enablement
 # ==============================================================================
 locals {
-  required_services = [
+  base_required_services = [
     "aiplatform.googleapis.com",
     "run.googleapis.com",
     "secretmanager.googleapis.com",
     "bigquery.googleapis.com",
+    "bigqueryconnection.googleapis.com",
+    "bigquerystorage.googleapis.com",
     "cloudbuild.googleapis.com",
     "artifactregistry.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "compute.googleapis.com",
     "iam.googleapis.com",
-    "storage.googleapis.com" # Required by `adk deploy agent_engine` staging (not used for OKF context storage)
+    "serviceusage.googleapis.com",
+    "storage.googleapis.com", # Required by `adk deploy agent_engine` staging (not used for OKF context storage)
+    "logging.googleapis.com",
+    "monitoring.googleapis.com",
+    "cloudtrace.googleapis.com",
+    "telemetry.googleapis.com"
   ]
+
+  required_services = concat(
+    local.base_required_services,
+    var.enable_iap ? ["iap.googleapis.com"] : []
+  )
 }
 
 resource "google_project_service" "apis" {
@@ -48,16 +60,13 @@ locals {
 
   sa_roles = [
     "roles/secretmanager.secretAccessor",
-    "roles/bigquery.dataEditor",
-    "roles/bigquery.jobUser",
     "roles/aiplatform.user",
-    "roles/compute.networkAdmin",
-    "roles/dns.peer",
     "roles/serviceusage.serviceUsageConsumer",
     "roles/run.invoker",
     "roles/storage.admin", # Required for `adk deploy agent_engine` staging buckets (not an OKF bucket)
     "roles/artifactregistry.writer",
-    "roles/logging.logWriter"
+    "roles/logging.logWriter",
+    "roles/cloudbuild.builds.builder"
   ]
 }
 
@@ -76,19 +85,18 @@ locals {
   reasoning_engine_sa_email = "service-${data.google_project.current.number}@gcp-sa-aiplatform-re.iam.gserviceaccount.com"
 
   aiplatform_sa_roles = [
-    "roles/compute.networkAdmin",
-    "roles/dns.peer",
     "roles/serviceusage.serviceUsageConsumer"
   ]
 
   reasoning_engine_roles = [
+    "roles/aiplatform.user",
     "roles/bigquery.dataEditor",
     "roles/bigquery.jobUser",
     "roles/secretmanager.secretAccessor",
     "roles/storage.objectAdmin", # Required for `adk deploy agent_engine` staging artifacts (not an OKF bucket)
-    "roles/compute.networkAdmin",
-    "roles/dns.peer",
-    "roles/serviceusage.serviceUsageConsumer"
+    "roles/serviceusage.serviceUsageConsumer",
+    "roles/cloudtrace.agent",
+    "roles/logging.logWriter"
   ]
 }
 
@@ -130,89 +138,40 @@ resource "google_project_iam_member" "reasoning_engine_permissions" {
 }
 
 # ==============================================================================
-# 3. Google Cloud Secret Manager (GitHub PAT for OKF Rules)
+# 3. Google Cloud Secret Manager (Pre-existing GitHub SSH Deploy Key)
 # ==============================================================================
-resource "google_secret_manager_secret" "github_pat" {
-  secret_id = var.secret_name
+data "google_secret_manager_secret" "github_deploy_key" {
+  secret_id = var.github_deploy_key_secret_name
   project   = var.project_id
-
-  labels = {
-    app       = "experthub"
-    component = "github-okf"
-  }
-
-  replication {
-    auto {}
-  }
-
-  depends_on = [google_project_service.apis]
-}
-
-resource "google_secret_manager_secret_version" "github_pat_version" {
-  count       = var.github_pat != "" ? 1 : 0
-  secret      = google_secret_manager_secret.github_pat.id
-  secret_data = var.github_pat
-}
-
-resource "google_secret_manager_secret_iam_member" "sa_secret_access" {
-  secret_id = google_secret_manager_secret.github_pat.secret_id
-  project   = var.project_id
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.app_service_account_email}"
-}
-
-
-resource "google_secret_manager_secret" "github_deploy_key" {
-  secret_id = "github-deploy-key"
-  project   = var.project_id
-
-  labels = {
-    app       = "experthub"
-    component = "github-deploy-key"
-  }
-
-  replication {
-    auto {}
-  }
 
   depends_on = [google_project_service.apis]
 }
 
 resource "google_secret_manager_secret_iam_member" "sa_deploy_key_access" {
-  secret_id = google_secret_manager_secret.github_deploy_key.secret_id
+  secret_id = data.google_secret_manager_secret.github_deploy_key.secret_id
   project   = var.project_id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${local.app_service_account_email}"
-}
-
-# ==============================================================================
-# 3c. Google Cloud Secret Manager (Gemini API Key)
-# ==============================================================================
-resource "google_secret_manager_secret" "gemini_api_key" {
-  secret_id = "gemini-api-key"
-  project   = var.project_id
-
-  labels = {
-    app       = "experthub"
-    component = "gemini-api"
-  }
-
-  replication {
-    auto {}
-  }
 
   depends_on = [google_project_service.apis]
 }
 
-resource "google_secret_manager_secret_iam_member" "sa_gemini_api_key_access" {
-  secret_id = google_secret_manager_secret.gemini_api_key.secret_id
+resource "google_secret_manager_secret_iam_member" "reasoning_engine_deploy_key_access" {
+  count     = (var.enable_reasoning_engine_iam || var.deploy_vertex_agents) ? 1 : 0
+  secret_id = data.google_secret_manager_secret.github_deploy_key.secret_id
   project   = var.project_id
   role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${local.app_service_account_email}"
+  member    = "serviceAccount:${local.reasoning_engine_sa_email}"
+
+  depends_on = [
+    google_project_service.apis,
+    null_resource.ensure_aiplatform_service_identities,
+    null_resource.deploy_customer_service_agent
+  ]
 }
 
 # ==============================================================================
-# 4. BigQuery Telemetry & Rating Datasets and Tables
+# 4. BigQuery Telemetry, Ratings & Vertex AI Connection
 # ==============================================================================
 
 # Telemetry dataset for Agent Analytics Plugin
@@ -286,11 +245,35 @@ resource "google_bigquery_table" "customer_ratings" {
   }
 }
 
+# BigQuery Cloud Resource Connection for Vertex AI / Gemini SQL functions (us.gemini)
+resource "google_bigquery_connection" "gemini" {
+  connection_id = "gemini"
+  project       = var.project_id
+  location      = var.bq_location
+  friendly_name = "Vertex AI Gemini Connection"
+  description   = "Cloud Resource connection for BigQuery AI.IF / AI.GENERATE / AI.CLASSIFY / AI.SCORE queries"
+
+  cloud_resource {}
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_project_iam_member" "bq_gemini_connection_vertex" {
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_bigquery_connection.gemini.cloud_resource[0].service_account_id}"
+
+  depends_on = [
+    google_project_service.apis,
+    google_bigquery_connection.gemini
+  ]
+}
+
 # ==============================================================================
 # 5. Artifact Registry (Frontend Docker Container Repository)
 # ==============================================================================
 resource "google_artifact_registry_repository" "frontend_repo" {
-  repository_id = var.artifact_repository_id
+  repository_id = var.artifact_repo
   location      = var.region
   project       = var.project_id
   description   = "Docker repository for Experthub Cloud Run frontend"
@@ -308,20 +291,30 @@ resource "google_artifact_registry_repository" "frontend_repo" {
 # ==============================================================================
 locals {
   default_image_tag  = "latest"
-  target_image_uri   = "${var.region}-docker.pkg.dev/${var.project_id}/${var.artifact_repository_id}/experthub-frontend:${local.default_image_tag}"
+  target_image_uri   = "${var.region}-docker.pkg.dev/${var.project_id}/${var.artifact_repo}/${var.service_name}:${local.default_image_tag}"
   frontend_image_url = var.frontend_image != "" ? var.frontend_image : local.target_image_uri
+
+  frontend_source_hashes = {
+    dockerfile_sha        = filesha256("${path.module}/../Dockerfile")
+    app_sha               = filesha256("${path.module}/../frontend/app.py")
+    frontend_reqs_sha     = filesha256("${path.module}/../frontend/requirements.txt")
+    template_sha          = filesha256("${path.module}/../frontend/templates/index.html")
+    auditor_sha           = filesha256("${path.module}/../auditor_agent/agent.py")
+    customer_service_sha  = filesha256("${path.module}/../customer_service_agent/agent.py")
+    customer_sha          = filesha256("${path.module}/../customer_agent/agent.py")
+    frontend_agent_md_sha = filesha256("${path.module}/../frontend/AGENT.md")
+    cs_agent_md_sha       = filesha256("${path.module}/../customer_service_agent/AGENT.md")
+    customer_agent_md_sha = filesha256("${path.module}/../customer_agent/AGENT.md")
+    auditor_agent_md_sha  = filesha256("${path.module}/../auditor_agent/AGENT.md")
+  }
+
+  frontend_build_revision_hash = sha256(jsonencode(local.frontend_source_hashes))
 }
 
 resource "null_resource" "build_frontend" {
   count = var.build_frontend_image ? 1 : 0
 
-  triggers = {
-    dockerfile_sha       = filesha256("${path.module}/../Dockerfile")
-    app_sha              = filesha256("${path.module}/../frontend/app.py")
-    template_sha         = filesha256("${path.module}/../frontend/templates/index.html")
-    auditor_sha          = filesha256("${path.module}/../auditor_agent/agent.py")
-    customer_service_sha = filesha256("${path.module}/../customer_service_agent/agent.py")
-  }
+  triggers = local.frontend_source_hashes
 
   provisioner "local-exec" {
     command = "gcloud builds submit --project=${var.project_id} --tag=${local.target_image_uri} ${path.module}/.."
@@ -337,20 +330,6 @@ resource "null_resource" "build_frontend" {
 # ==============================================================================
 # 7. Vertex AI Agent Engine Deployment Provisioners (Automated by default)
 # ==============================================================================
-resource "google_compute_network_attachment" "agent_engine_psc" {
-  name                  = "agent-engine-psc-na"
-  project               = var.project_id
-  region                = var.region
-  description           = "Private Service Connect network attachment for Vertex AI Agent Engine"
-  connection_preference = "ACCEPT_AUTOMATIC"
-
-  subnetworks = [
-    "projects/${var.project_id}/regions/${var.region}/subnetworks/default"
-  ]
-
-  depends_on = [google_project_service.apis]
-}
-
 resource "null_resource" "prepare_agent_venv" {
   count = var.deploy_vertex_agents ? 1 : 0
 
@@ -362,7 +341,7 @@ resource "null_resource" "prepare_agent_venv" {
 
   provisioner "local-exec" {
     working_dir = "${path.module}/.."
-    command     = "test -x .venv/bin/adk || (python3 -m venv .venv && .venv/bin/pip install --upgrade pip && .venv/bin/pip install -r customer_service_agent/requirements.txt -r customer_agent/requirements.txt -r auditor_agent/requirements.txt)"
+    command     = "(test -x .venv/bin/python3 || python3 -m venv .venv) && .venv/bin/pip install -q --upgrade pip && .venv/bin/pip install -q -r customer_service_agent/requirements.txt -r customer_agent/requirements.txt -r auditor_agent/requirements.txt"
   }
 }
 
@@ -370,22 +349,36 @@ resource "null_resource" "deploy_customer_service_agent" {
   count = var.deploy_vertex_agents ? 1 : 0
 
   triggers = {
-    project_id = var.project_id
-    region     = var.region
-    agent_code = filesha256("${path.module}/../customer_service_agent/agent.py")
-    agent_md   = filesha256("${path.module}/../customer_service_agent/AGENT.md")
-    reqs       = filesha256("${path.module}/../customer_service_agent/requirements.txt")
+    project_id                    = var.project_id
+    region                        = var.region
+    okf_github_repo               = var.okf_github_repo
+    github_deploy_key_secret_name = var.github_deploy_key_secret_name
+    agent_code                    = filesha256("${path.module}/../customer_service_agent/agent.py")
+    agent_md                      = filesha256("${path.module}/../customer_service_agent/AGENT.md")
+    reqs                          = filesha256("${path.module}/../customer_service_agent/requirements.txt")
+    deploy_py                     = filesha256("${path.module}/../customer_service_agent/deploy.py")
+    config                        = filesha256("${path.module}/../customer_service_agent/.agent_engine_config.json")
   }
 
   provisioner "local-exec" {
     working_dir = "${path.module}/.."
     command     = ".venv/bin/python3 customer_service_agent/deploy.py --project=${var.project_id} --region=${var.region} --otel_to_cloud"
+    environment = {
+      OKF_GITHUB_REPO               = var.okf_github_repo
+      GITHUB_DEPLOY_KEY_SECRET_NAME = var.github_deploy_key_secret_name
+    }
   }
 
   depends_on = [
     google_project_service.apis,
-    google_secret_manager_secret.github_deploy_key,
+    google_project_iam_member.sa_permissions,
+    google_project_iam_member.aiplatform_sa_permissions,
+    data.google_secret_manager_secret.github_deploy_key,
+    google_secret_manager_secret_iam_member.sa_deploy_key_access,
     google_bigquery_dataset.agent_telemetry,
+    google_bigquery_table.customer_ratings,
+    google_bigquery_connection.gemini,
+    google_project_iam_member.bq_gemini_connection_vertex,
     null_resource.prepare_agent_venv
   ]
 }
@@ -399,6 +392,8 @@ resource "null_resource" "deploy_customer_agent" {
     agent_code = filesha256("${path.module}/../customer_agent/agent.py")
     agent_md   = filesha256("${path.module}/../customer_agent/AGENT.md")
     reqs       = filesha256("${path.module}/../customer_agent/requirements.txt")
+    deploy_py  = filesha256("${path.module}/../customer_agent/deploy.py")
+    config     = filesha256("${path.module}/../customer_agent/.agent_engine_config.json")
   }
 
   provisioner "local-exec" {
@@ -408,10 +403,12 @@ resource "null_resource" "deploy_customer_agent" {
 
   depends_on = [
     google_project_service.apis,
-    google_bigquery_table.customer_ratings,
-    google_compute_network_attachment.agent_engine_psc,
+    google_project_iam_member.sa_permissions,
     google_project_iam_member.aiplatform_sa_permissions,
     google_project_iam_member.reasoning_engine_permissions,
+    google_bigquery_table.customer_ratings,
+    google_bigquery_connection.gemini,
+    google_project_iam_member.bq_gemini_connection_vertex,
     null_resource.prepare_agent_venv
   ]
 }
@@ -420,23 +417,39 @@ resource "null_resource" "deploy_auditor_agent" {
   count = var.deploy_vertex_agents ? 1 : 0
 
   triggers = {
-    project_id = var.project_id
-    region     = var.region
-    agent_code = filesha256("${path.module}/../auditor_agent/agent.py")
-    agent_md   = filesha256("${path.module}/../auditor_agent/AGENT.md")
-    reqs       = filesha256("${path.module}/../auditor_agent/requirements.txt")
+    project_id                    = var.project_id
+    region                        = var.region
+    okf_github_repo               = var.okf_github_repo
+    github_deploy_key_secret_name = var.github_deploy_key_secret_name
+    agent_code                    = filesha256("${path.module}/../auditor_agent/agent.py")
+    agent_md                      = filesha256("${path.module}/../auditor_agent/AGENT.md")
+    reqs                          = filesha256("${path.module}/../auditor_agent/requirements.txt")
+    deploy_py                     = filesha256("${path.module}/../auditor_agent/deploy.py")
+    config                        = filesha256("${path.module}/../auditor_agent/.agent_engine_config.json")
+    skills_sha                    = sha256(join("", [for f in sort(fileset("${path.module}/../auditor_agent/skills", "**")) : filesha256("${path.module}/../auditor_agent/skills/${f}")]))
   }
 
   provisioner "local-exec" {
     working_dir = "${path.module}/.."
     command     = ".venv/bin/python3 auditor_agent/deploy.py --project=${var.project_id} --region=${var.region} --otel_to_cloud"
+    environment = {
+      OKF_GITHUB_REPO               = var.okf_github_repo
+      GITHUB_DEPLOY_KEY_SECRET_NAME = var.github_deploy_key_secret_name
+    }
   }
 
   depends_on = [
     google_project_service.apis,
-    google_secret_manager_secret.github_deploy_key,
+    google_project_iam_member.sa_permissions,
+    google_project_iam_member.aiplatform_sa_permissions,
+    google_project_iam_member.reasoning_engine_permissions,
+    data.google_secret_manager_secret.github_deploy_key,
+    google_secret_manager_secret_iam_member.sa_deploy_key_access,
+    google_secret_manager_secret_iam_member.reasoning_engine_deploy_key_access,
     google_bigquery_dataset.agent_telemetry,
     google_bigquery_table.customer_ratings,
+    google_bigquery_connection.gemini,
+    google_project_iam_member.bq_gemini_connection_vertex,
     null_resource.prepare_agent_venv
   ]
 }
@@ -445,11 +458,14 @@ resource "null_resource" "deploy_auditor_agent" {
 # 8. Google Cloud Run Service (Frontend Web Application)
 # ==============================================================================
 resource "google_cloud_run_v2_service" "frontend" {
-  name                 = var.frontend_service_name
+  provider             = google-beta
+  name                 = var.service_name
   location             = var.region
   project              = var.project_id
   ingress              = "INGRESS_TRAFFIC_ALL"
-  invoker_iam_disabled = var.invoker_iam_disabled
+  invoker_iam_disabled = var.enable_iap ? false : var.invoker_iam_disabled
+  iap_enabled          = var.enable_iap
+  launch_stage         = var.enable_iap ? "BETA" : null
   deletion_protection  = false
 
   template {
@@ -472,6 +488,7 @@ resource "google_cloud_run_v2_service" "frontend" {
           cpu    = "1000m"
           memory = "512Mi"
         }
+        cpu_idle = false
       }
 
       env {
@@ -483,12 +500,24 @@ resource "google_cloud_run_v2_service" "frontend" {
         value = var.region
       }
       env {
-        name  = "BQ_LOCATION"
-        value = var.bq_location
+        name  = "GOOGLE_GENAI_USE_VERTEXAI"
+        value = "true"
+      }
+      env {
+        name  = "GOOGLE_CLOUD_LOCATION"
+        value = "global"
+      }
+      env {
+        name  = "VERTEX_AI_LOCATION"
+        value = "global"
+      }
+      env {
+        name  = "OKF_GITHUB_REPO"
+        value = var.okf_github_repo
       }
       env {
         name  = "GITHUB_DEPLOY_KEY_SECRET_NAME"
-        value = "github-deploy-key"
+        value = var.github_deploy_key_secret_name
       }
       env {
         name  = "CUSTOMER_SERVICE_AGENT_ID"
@@ -501,6 +530,10 @@ resource "google_cloud_run_v2_service" "frontend" {
       env {
         name  = "AUDITOR_AGENT_ID"
         value = var.auditor_agent_id
+      }
+      env {
+        name  = "BUILD_REVISION_HASH"
+        value = local.frontend_build_revision_hash
       }
 
       startup_probe {
@@ -521,6 +554,10 @@ resource "google_cloud_run_v2_service" "frontend" {
 
   depends_on = [
     google_project_service.apis,
+    google_project_iam_member.sa_permissions,
+    google_secret_manager_secret_iam_member.sa_deploy_key_access,
+    google_bigquery_connection.gemini,
+    google_project_iam_member.bq_gemini_connection_vertex,
     google_artifact_registry_repository.frontend_repo,
     null_resource.build_frontend,
     null_resource.deploy_customer_service_agent,
@@ -537,4 +574,47 @@ resource "google_cloud_run_v2_service_iam_member" "public_access" {
   name     = google_cloud_run_v2_service.frontend.name
   role     = "roles/run.invoker"
   member   = "allUsers"
+}
+
+# Optional opt-in IAP Service Agent & IAM Accessors (only provisioned when enable_iap = true)
+resource "null_resource" "ensure_iap_service_identity" {
+  count = var.enable_iap ? 1 : 0
+
+  triggers = {
+    project_id = var.project_id
+  }
+
+  provisioner "local-exec" {
+    command = "gcloud beta services identity create --service=iap.googleapis.com --project=${var.project_id} --quiet >/dev/null 2>&1 || true"
+  }
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_cloud_run_v2_service_iam_member" "iap_invoker" {
+  count    = var.enable_iap ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.frontend.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-iap.iam.gserviceaccount.com"
+
+  depends_on = [
+    google_project_service.apis,
+    null_resource.ensure_iap_service_identity
+  ]
+}
+
+resource "google_iap_web_cloud_run_service_iam_member" "iap_access" {
+  for_each               = var.enable_iap ? toset(var.iap_members) : toset([])
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.frontend.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.key
+
+  depends_on = [
+    google_project_service.apis,
+    google_cloud_run_v2_service.frontend
+  ]
 }
