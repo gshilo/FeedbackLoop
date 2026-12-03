@@ -460,6 +460,29 @@ gcloud config set project "${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1 || true
 # ==============================================================================
 # Helper functions
 # ==============================================================================
+# Runs a resource-creation command and treats "already exists" (ALREADY_EXISTS / 409)
+# as non-fatal so re-runs, stale pre-checks, or race conditions do not fail the
+# deployment, while still failing fast on all other errors.
+run_create_idempotent() {
+    local resource_label="$1"
+    shift
+    local output=""
+    local status=0
+    output="$("$@" </dev/null 2>&1)" || status=$?
+    if [[ ${status} -eq 0 ]]; then
+        return 0
+    fi
+    if printf '%s' "${output}" | grep -Eiq 'already[[:space:]_-]*exists|alreadyExists|HTTP(Error)?[[:space:]]+409|(status|code)[[:space:]]*[:=]?[[:space:]]*409'; then
+        echo "    ${resource_label} already exists (continuing)."
+        return 0
+    fi
+    echo "Error: Failed to create ${resource_label} (exit code ${status}):" >&2
+    if [[ -n "${output}" ]]; then
+        printf '%s\n' "${output}" >&2
+    fi
+    return "${status}"
+}
+
 bind_project_role() {
     local member="$1"
     local role="$2"
@@ -628,11 +651,12 @@ echo "--> Step 2/6: Configuring Service Account and IAM roles..."
 if [[ "${CREATE_SA}" == "true" ]]; then
     if ! gcloud iam service-accounts describe "${APP_SA_EMAIL}" --project="${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1; then
         echo "    Creating dedicated service account '${SERVICE_ACCOUNT_ID}'..."
-        gcloud iam service-accounts create "${SERVICE_ACCOUNT_ID}" \
-            --display-name="Experthub Application Service Account" \
-            --description="Dedicated service account for Experthub Cloud Run and Vertex AI agents" \
-            --project="${ACTIVE_PROJECT}" \
-            --quiet
+        run_create_idempotent "Service account '${APP_SA_EMAIL}'" \
+            gcloud iam service-accounts create "${SERVICE_ACCOUNT_ID}" \
+                --display-name="Experthub Application Service Account" \
+                --description="Dedicated service account for Experthub Cloud Run and Vertex AI agents" \
+                --project="${ACTIVE_PROJECT}" \
+                --quiet
     else
         echo "    Service account '${APP_SA_EMAIL}' already exists."
     fi
@@ -670,49 +694,53 @@ echo "--> Step 3/6: Provisioning BigQuery datasets, tables, and Gemini connectio
 
 if ! bq --project_id="${ACTIVE_PROJECT}" show --dataset "${ACTIVE_PROJECT}:agent_telemetry" </dev/null >/dev/null 2>&1; then
     echo "    Creating BigQuery dataset 'agent_telemetry' in ${BQ_LOCATION}..."
-    bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
-        --dataset \
-        --description="Telemetry dataset populated by ADK 2.0 Agent Analytics Plugin" \
-        --label="app:experthub" \
-        --label="component:telemetry" \
-        "${ACTIVE_PROJECT}:agent_telemetry" </dev/null >/dev/null
+    run_create_idempotent "BigQuery dataset 'agent_telemetry'" \
+        bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
+            --dataset \
+            --description="Telemetry dataset populated by ADK 2.0 Agent Analytics Plugin" \
+            --label="app:experthub" \
+            --label="component:telemetry" \
+            "${ACTIVE_PROJECT}:agent_telemetry"
 else
     echo "    BigQuery dataset 'agent_telemetry' already exists."
 fi
 
 if ! bq --project_id="${ACTIVE_PROJECT}" show --dataset "${ACTIVE_PROJECT}:demo" </dev/null >/dev/null 2>&1; then
     echo "    Creating BigQuery dataset 'demo' in ${BQ_LOCATION}..."
-    bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
-        --dataset \
-        --description="Customer ratings and feedback dataset for ApexHome & Electro demo" \
-        --label="app:experthub" \
-        --label="component:ratings" \
-        "${ACTIVE_PROJECT}:demo" </dev/null >/dev/null
+    run_create_idempotent "BigQuery dataset 'demo'" \
+        bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
+            --dataset \
+            --description="Customer ratings and feedback dataset for ApexHome & Electro demo" \
+            --label="app:experthub" \
+            --label="component:ratings" \
+            "${ACTIVE_PROJECT}:demo"
 else
     echo "    BigQuery dataset 'demo' already exists."
 fi
 
 if ! bq --project_id="${ACTIVE_PROJECT}" show "${ACTIVE_PROJECT}:demo.customer_ratings" </dev/null >/dev/null 2>&1; then
     echo "    Creating BigQuery table 'demo.customer_ratings'..."
-    bq --project_id="${ACTIVE_PROJECT}" mk \
-        --table \
-        --description="Customer post-conversation evaluation ratings (1-5) and feedback" \
-        --label="app:experthub" \
-        "${ACTIVE_PROJECT}:demo.customer_ratings" \
-        "customer_id:INTEGER,customer_name:STRING,rating:INTEGER,description:STRING,timestamp:DATETIME" </dev/null >/dev/null
+    run_create_idempotent "BigQuery table 'demo.customer_ratings'" \
+        bq --project_id="${ACTIVE_PROJECT}" mk \
+            --table \
+            --description="Customer post-conversation evaluation ratings (1-5) and feedback" \
+            --label="app:experthub" \
+            "${ACTIVE_PROJECT}:demo.customer_ratings" \
+            "customer_id:INTEGER,customer_name:STRING,rating:INTEGER,description:STRING,timestamp:DATETIME"
 else
     echo "    BigQuery table 'demo.customer_ratings' already exists."
 fi
 
 if ! bq --project_id="${ACTIVE_PROJECT}" show --connection --location="${BQ_LOCATION}" "${ACTIVE_PROJECT}.${BQ_LOCATION}.gemini" </dev/null >/dev/null 2>&1; then
     echo "    Creating BigQuery Cloud Resource connection '${BQ_LOCATION}.gemini'..."
-    bq mk --connection \
-        --location="${BQ_LOCATION}" \
-        --project_id="${ACTIVE_PROJECT}" \
-        --connection_type=CLOUD_RESOURCE \
-        --display_name="Vertex AI Gemini Connection" \
-        --description="Cloud Resource connection for BigQuery AI.IF / AI.GENERATE / AI.CLASSIFY / AI.SCORE queries" \
-        gemini </dev/null >/dev/null
+    run_create_idempotent "BigQuery connection '${BQ_LOCATION}.gemini'" \
+        bq mk --connection \
+            --location="${BQ_LOCATION}" \
+            --project_id="${ACTIVE_PROJECT}" \
+            --connection_type=CLOUD_RESOURCE \
+            --display_name="Vertex AI Gemini Connection" \
+            --description="Cloud Resource connection for BigQuery AI.IF / AI.GENERATE / AI.CLASSIFY / AI.SCORE queries" \
+            gemini
 else
     echo "    BigQuery connection '${BQ_LOCATION}.gemini' already exists."
 fi
@@ -734,13 +762,14 @@ echo "--> Step 4/6: Provisioning Artifact Registry and frontend container image.
 
 if ! gcloud artifacts repositories describe "${ARTIFACT_REPO}" --location="${REGION}" --project="${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1; then
     echo "    Creating Artifact Registry Docker repository '${ARTIFACT_REPO}' in ${REGION}..."
-    gcloud artifacts repositories create "${ARTIFACT_REPO}" \
-        --repository-format=docker \
-        --location="${REGION}" \
-        --project="${ACTIVE_PROJECT}" \
-        --description="Docker repository for Experthub Cloud Run frontend" \
-        --labels="app=experthub" \
-        --quiet
+    run_create_idempotent "Artifact Registry repository '${ARTIFACT_REPO}'" \
+        gcloud artifacts repositories create "${ARTIFACT_REPO}" \
+            --repository-format=docker \
+            --location="${REGION}" \
+            --project="${ACTIVE_PROJECT}" \
+            --description="Docker repository for Experthub Cloud Run frontend" \
+            --labels="app=experthub" \
+            --quiet
 else
     echo "    Artifact Registry repository '${ARTIFACT_REPO}' already exists."
 fi
