@@ -108,6 +108,7 @@ google-adk>=1.18.0
 .
 ├── README.md                          # Root documentation + Mermaid architecture diagram
 ├── AGENT.md                           # Master agent ecosystem specification & Secret Manager auth
+├── deploy.sh                          # Automated end-to-end pure shell deployment script (no Terraform)
 ├── deploy_terraform.sh                # Automated end-to-end Terraform deployment script
 ├── reset_demo_state.py                # Safe demo reset utility (BigQuery TRUNCATE + GitHub OKF reset)
 ├── terraform/                         # Terraform Infrastructure as Code configuration
@@ -180,15 +181,17 @@ google-adk>=1.18.0
 
 ## 6. Deploy in a New GCP Project & New GitHub Repository
 
-The entire system can be deployed into a **brand-new Google Cloud project** connected to a **brand-new GitHub repository** using `./deploy_terraform.sh` and the Infrastructure as Code configuration in `terraform/` (see [`terraform/README.md`](terraform/README.md) for the full variable and output reference).
+The entire system can be deployed into a **brand-new Google Cloud project** connected to a **brand-new GitHub repository** using either:
+* **`./deploy.sh`** — pure shell script using only `gcloud`, `bq`, and `python3` (**no Terraform required**; ideal for constrained disk/VM environments)
+* **`./deploy_terraform.sh`** — Infrastructure as Code configuration in `terraform/` (see [`terraform/README.md`](terraform/README.md) for the full variable and output reference).
 
 ### Prerequisites
 
 Install the following tools locally before starting:
 
-* [Terraform](https://developer.hashicorp.com/terraform/downloads) ≥ v1.5.0 (`terraform`)
 * [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) (`gcloud`) and the BigQuery CLI (`bq`)
 * Python 3.10+ (`python3` with `venv`)
+* [Terraform](https://developer.hashicorp.com/terraform/downloads) ≥ v1.5.0 (`terraform`) — *only required if using `./deploy_terraform.sh`; not needed for `./deploy.sh`*
 * `git` and OpenSSH (`ssh-keygen`)
 * A GitHub account with permission to create a repository and add a Deploy Key
 * A Google Cloud billing account and IAM permissions to enable APIs and provision resources (`roles/owner` or admin roles for Vertex AI, BigQuery, Secret Manager, Cloud Run, Artifact Registry, Cloud Build, IAM, and Service Usage).
@@ -274,14 +277,21 @@ gcloud secrets versions add github-deploy-key \
 
 *(If you prefer a custom secret name instead of `github-deploy-key`, pass `--github-deploy-key-secret <SECRET_NAME>` to `./deploy_terraform.sh` or set `github_deploy_key_secret_name` in Terraform.)*
 
-#### Step 5: Clone This Repository & Deploy with `./deploy_terraform.sh`
+#### Step 5: Clone This Repository & Deploy (`./deploy.sh` or `./deploy_terraform.sh`)
 
-Clone this repository and run `./deploy_terraform.sh` from the repository root:
+Clone this repository and run **`./deploy.sh`** (no Terraform required) or **`./deploy_terraform.sh`** from the repository root:
 
 ```bash
 git clone <YOUR_REPO_URL>
 cd experthub
 
+# Option A: Pure shell deployment (no Terraform required; uses only gcloud, bq, python3)
+./deploy.sh \
+  --project <YOUR_GCP_PROJECT_ID> \
+  --okf-repo <YOUR_OKF_GITHUB_REPO> \
+  -y
+
+# Option B: Terraform deployment
 ./deploy_terraform.sh \
   --project <YOUR_GCP_PROJECT_ID> \
   --okf-repo <YOUR_OKF_GITHUB_REPO> \
@@ -289,6 +299,8 @@ cd experthub
 ```
 
 *`--okf-repo` is required (no default) and accepts `owner/repo` or a full GitHub SSH/HTTPS URL. If you used a custom Secret Manager secret name in Step 4, add `--github-deploy-key-secret <SECRET_NAME>`.*
+
+`./deploy.sh` provides full parity with `./deploy_terraform.sh` (including `--dry-run`, `--build-image`, `--skip-agents`, `--create-service-account`, `--service-account`, `--allow-public-allusers`, `--enable-iap`, and `--iap-member`), reuses any pre-installed `adk`/`vertexai` Python environment before falling back to `.venv` with `pip install --no-cache-dir`, and is safe to re-run idempotently.
 
 On a clean project, `./deploy_terraform.sh` automatically:
 1. Validates `terraform`, `gcloud`, `bq`, `python3`, active `gcloud` + ADC authentication, and that the pre-created Secret Manager secret exists with an enabled version.
