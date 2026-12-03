@@ -257,17 +257,19 @@ In your OKF GitHub repository:
 Pre-create the Secret Manager secret in your GCP project and upload the private key. Terraform reads this existing secret and grants `roles/secretmanager.secretAccessor` IAM permissions to your Cloud Run and Vertex AI Agent Engine service accounts:
 
 ```bash
+export PROJECT_ID=<YOUR_GCP_PROJECT_ID>
+
 # Ensure Secret Manager API is enabled (safe to re-run)
-gcloud services enable secretmanager.googleapis.com --project=<YOUR_GCP_PROJECT_ID>
+gcloud services enable secretmanager.googleapis.com --project=$PROJECT_ID
 
 # Create the secret and upload the private SSH deploy key
 gcloud secrets create github-deploy-key \
   --replication-policy="automatic" \
-  --project=<YOUR_GCP_PROJECT_ID>
+  --project=$PROJECT_ID
 
 gcloud secrets versions add github-deploy-key \
-  --data-file=~/.ssh/experthub_deploy_key \
-  --project=<YOUR_GCP_PROJECT_ID>
+      --data-file ~/.ssh/experthub_deploy_key \
+      --project="$PROJECT_ID"
 ```
 
 *(If you prefer a custom secret name instead of `github-deploy-key`, pass `--github-deploy-key-secret <SECRET_NAME>` to `./deploy_terraform.sh` or set `github_deploy_key_secret_name` in Terraform.)*
