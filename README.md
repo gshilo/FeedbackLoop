@@ -190,7 +190,7 @@ The entire system can be deployed into a **brand-new Google Cloud project** conn
 Install the following tools locally before starting:
 
 * [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) (`gcloud`) and the BigQuery CLI (`bq`)
-* Python 3.10+ (`python3` with `venv`)
+* Python 3.10+ (`python3` with `venv` — on Debian/Ubuntu VMs where `ensurepip` is packaged separately, run `sudo apt-get update && sudo apt-get install -y python3-venv` first)
 * [Terraform](https://developer.hashicorp.com/terraform/downloads) ≥ v1.5.0 (`terraform`) — *only required if using `./deploy_terraform.sh`; not needed for `./deploy.sh`*
 * `git` and OpenSSH (`ssh-keygen`)
 * A GitHub account with permission to create a repository and add a Deploy Key
@@ -209,15 +209,22 @@ gcloud projects create <YOUR_GCP_PROJECT_ID> --name="ExpertHub Demo"
 # Set your active project (ensure billing is linked to this project!)
 gcloud config set project <YOUR_GCP_PROJECT_ID>
 
-# Authenticate gcloud CLI and Application Default Credentials (required by Terraform & ADK)
+# Authenticate gcloud CLI
 gcloud auth login
+
+# Enable bootstrap APIs upfront on a brand-new GCP project:
+# - secretmanager: store the GitHub deploy key in Step 4
+# - cloudresourcemanager & serviceusage: required by ADC quota-project setup and `terraform plan`
+gcloud services enable \
+  secretmanager.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  serviceusage.googleapis.com \
+  --project=<YOUR_GCP_PROJECT_ID>
+
+# Authenticate Application Default Credentials (required by Terraform & ADK).
+# Note: If running on a GCE VM, answer 'Y' at the prompt so ADC uses your user
+# account rather than the VM's default metadata service account scopes.
 gcloud auth application-default login
-```
-
-Enable the Secret Manager API upfront so you can store the GitHub deploy key in Step 4 (a brand-new GCP project will not have it enabled yet):
-
-```bash
-gcloud services enable secretmanager.googleapis.com --project=<YOUR_GCP_PROJECT_ID>
 ```
 
 #### Step 2: Create the OKF GitHub Repository & Register an `ed25519` SSH Deploy Key
@@ -252,11 +259,11 @@ git init -b main
 touch dynamic_context.md
 git add dynamic_context.md
 git commit -m "Initialize OKF dynamic context"
-git remote add origin git@github.com:<YOUR_OKF_GITHUB_REPO>.git
+git remote add origin git@github.com:<YOUR_GITHUB_USER_OR_ORG>/experthub-context.git
 
-GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes" git push -u origin main
+GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin main
 git checkout -b new_version
-GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes" git push -u origin new_version
+GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin new_version
 cd ..
 ```
 
@@ -389,6 +396,9 @@ Key Terraform outputs include `frontend_url`, `bigquery_datasets`, `customer_rat
     --project=<YOUR_GCP_PROJECT_ID>
   ```
   *(All Gemini model calls use Vertex AI IAM / ADC via `GOOGLE_GENAI_USE_VERTEXAI=true` and BigQuery `AI.*` functions via the `us.gemini` connection — no Gemini API key is needed.)*
+* **First-Run IAM Propagation & `.venv` Recovery:**
+  * On a brand-new GCP project, IAM bindings granted to the default Compute Engine / Cloud Build service account (`roles/serviceusage.serviceUsageConsumer`) can take 1–2 minutes to propagate. If `gcloud builds submit` fails on the first run with `PERMISSION_DENIED: Caller does not have required permission to use project ...`, wait ~60 seconds and re-run `./deploy_terraform.sh` (which is idempotent).
+  * If `python3 -m venv .venv` fails on Debian/Ubuntu before `python3-venv` is installed, it leaves behind a partial `.venv/bin/python3` without `pip`. Install `python3-venv` (`sudo apt-get update && sudo apt-get install -y python3-venv`) and remove the incomplete `.venv` directory (`rm -rf .venv`) before re-running `./deploy_terraform.sh`.
 * **Single Deployment Path:** Terraform (`./deploy_terraform.sh` or native `terraform apply`) is the unified deployment path for the entire stack. Individual agents can also be redeployed directly with:
   ```bash
   OKF_GITHUB_REPO=<YOUR_OKF_GITHUB_REPO> \
