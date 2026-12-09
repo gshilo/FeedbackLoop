@@ -220,40 +220,45 @@ Enable the Secret Manager API upfront so you can store the GitHub deploy key in 
 gcloud services enable secretmanager.googleapis.com --project=<YOUR_GCP_PROJECT_ID>
 ```
 
-#### Step 2: Create a New GitHub Repository for the OKF File (`main` and `new_version` Branches)
+#### Step 2: Create the OKF GitHub Repository & Register an `ed25519` SSH Deploy Key
 
-ExpertHub stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (the deployed agents authenticate over SSH using the deploy key).
+ExpertHub stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (both the initial push in Step 3 and the deployed agents authenticate over SSH using the deploy key).
 
 1. Create a new empty repository on GitHub (without initializing a README, e.g. `https://github.com/<YOUR_GITHUB_USER_OR_ORG>/experthub-context`).
-2. Initialize it locally with both required branches (`main` for approved live rules and `new_version` for Auditor proposals) and push them to GitHub:
-
-```bash
-mkdir experthub-context && cd experthub-context
-git init -b main
-touch dynamic_context.md
-git add dynamic_context.md
-git commit -m "Initialize OKF dynamic context"
-git remote add origin git@github.com:<YOUR_OKF_GITHUB_REPO>.git
-git push -u origin main
-git checkout -b new_version
-git push -u origin new_version
-cd ..
-```
-
-#### Step 3: Generate an `ed25519` SSH Deploy Key & Register It on GitHub
-
-Generate a dedicated `ed25519` SSH key pair and display the public key:
+2. Generate a dedicated `ed25519` SSH key pair and display the public key:
 
 ```bash
 ssh-keygen -t ed25519 -C "experthub-deploy-key" -f ~/.ssh/experthub_deploy_key -N ""
 cat ~/.ssh/experthub_deploy_key.pub
 ```
 
-In your OKF GitHub repository:
-1. Open **Settings → Deploy keys → Add deploy key**.
-2. Give it a title (e.g., `experthub-agent-deploy-key`) and paste the full output of `~/.ssh/experthub_deploy_key.pub`.
-3. Check **Allow write access** (required so the Auditor Agent can push proposed OKF rules to `new_version`).
-4. Click **Add key**.
+3. In your OKF GitHub repository:
+   * Open **Settings → Deploy keys → Add deploy key**.
+   * Give it a title (e.g., `experthub-agent-deploy-key`) and paste the full output of `~/.ssh/experthub_deploy_key.pub`.
+   * Check **Allow write access** (required for pushing the initial branches and so the Auditor Agent can push proposed OKF rules to `new_version`).
+   * Click **Add key**.
+
+#### Step 3: Initialize the OKF Repository (`main` and `new_version` Branches)
+
+Initialize the repository locally with both required branches (`main` for approved live rules and `new_version` for Auditor proposals) and push them to GitHub using the deploy key registered in Step 2:
+
+```bash
+# Configure Git identity if not already set on this machine
+git config --global user.name "<YOUR_NAME>"
+git config --global user.email "<YOUR_EMAIL>"
+
+mkdir -p experthub-context && cd experthub-context
+git init -b main
+touch dynamic_context.md
+git add dynamic_context.md
+git commit -m "Initialize OKF dynamic context"
+git remote add origin git@github.com:<YOUR_OKF_GITHUB_REPO>.git
+
+GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes" git push -u origin main
+git checkout -b new_version
+GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes" git push -u origin new_version
+cd ..
+```
 
 #### Step 4: Store the Private Deploy Key in GCP Secret Manager
 
