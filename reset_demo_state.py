@@ -39,14 +39,14 @@ def _ensure_venv() -> None:
     except ImportError:
         pass
 
-    if os.environ.get("_EXPERTHUB_VENV_REEXEC") == "1":
+    if os.environ.get("_FEEDBACKLOOP_VENV_REEXEC") == "1":
         return
 
     script_dir = Path(__file__).resolve().parent
     venv_python = script_dir / ".venv" / "bin" / "python3"
     if venv_python.is_file() and os.access(venv_python, os.X_OK):
         env = os.environ.copy()
-        env["_EXPERTHUB_VENV_REEXEC"] = "1"
+        env["_FEEDBACKLOOP_VENV_REEXEC"] = "1"
         os.execve(str(venv_python), [str(venv_python), *sys.argv], env)
 
 
@@ -351,10 +351,10 @@ def reset_git_repository(
             "-o UserKnownHostsFile=/dev/null "
             "-o LogLevel=ERROR"
         )
-        git_env["GIT_AUTHOR_NAME"] = "ExpertHub Reset Tool"
-        git_env["GIT_AUTHOR_EMAIL"] = "reset-demo@experthub.local"
-        git_env["GIT_COMMITTER_NAME"] = "ExpertHub Reset Tool"
-        git_env["GIT_COMMITTER_EMAIL"] = "reset-demo@experthub.local"
+        git_env["GIT_AUTHOR_NAME"] = "FeedbackLoop Reset Tool"
+        git_env["GIT_AUTHOR_EMAIL"] = "reset-demo@feedbackloop.local"
+        git_env["GIT_COMMITTER_NAME"] = "FeedbackLoop Reset Tool"
+        git_env["GIT_COMMITTER_EMAIL"] = "reset-demo@feedbackloop.local"
 
         with tempfile.TemporaryDirectory() as temp_dir:
             print(f"[*] Cloning repository into temporary directory...")
@@ -480,7 +480,7 @@ def reset_git_repository(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Reset ExpertHub demo state (truncate BigQuery tables and clear OKF dynamic context in the configured GitHub repository)."
+        description="Reset FeedbackLoop demo state (truncate BigQuery tables and clear OKF dynamic context in the configured GitHub repository)."
     )
     parser.add_argument(
         "--project",
@@ -564,7 +564,7 @@ def main():
             sys.exit(1)
 
     print("=====================================================")
-    print("        EXPERTHUB DEMO STATE RESET UTILITY           ")
+    print("       FEEDBACKLOOP DEMO STATE RESET UTILITY         ")
     print("=====================================================")
     print(f"Project ID: {args.project}")
     print(f"Dry Run   : {args.dry_run}")

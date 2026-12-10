@@ -56,9 +56,9 @@ class TestEnsureBigQueryRatingsTable:
         mock_client = MagicMock()
         with patch.object(customer_agent_mod.bigquery, "Client", return_value=mock_client) as mock_cls:
             customer_agent_mod._BQ_TABLE_VERIFIED = False
-            customer_agent_mod.ensure_bigquery_ratings_table(project_id="experthub-test")
+            customer_agent_mod.ensure_bigquery_ratings_table(project_id="feedbackloop-test")
 
-        mock_cls.assert_called_once_with(project="experthub-test")
+        mock_cls.assert_called_once_with(project="feedbackloop-test")
         mock_client.create_dataset.assert_called_once()
         dataset_arg = mock_client.create_dataset.call_args.args[0]
         assert mock_client.create_dataset.call_args.kwargs.get("exists_ok") is True
@@ -88,7 +88,7 @@ class TestEnsureBigQueryRatingsTable:
         ):
             customer_agent_mod._BQ_TABLE_VERIFIED = False
             # Should not raise
-            customer_agent_mod.ensure_bigquery_ratings_table(project_id="experthub-test")
+            customer_agent_mod.ensure_bigquery_ratings_table(project_id="feedbackloop-test")
             assert customer_agent_mod._BQ_TABLE_VERIFIED is False
 
 

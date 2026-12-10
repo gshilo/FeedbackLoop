@@ -45,7 +45,7 @@ To build and deploy the frontend container to Cloud Run with public access:
 
 ```bash
 # Build and deploy from repository root (or run ./deploy_terraform.sh --build-image)
-gcloud run deploy experthub-frontend \
+gcloud run deploy feedbackloop-frontend \
     --source . \
     --region us-central1 \
     --project <YOUR_GCP_PROJECT_ID> \

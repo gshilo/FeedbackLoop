@@ -72,7 +72,7 @@ To enable the Auditor Agent to push generated OKF rules to GitHub over SSH:
 2. Pre-create the secret and store the private key in Google Cloud Secret Manager under secret name `github-deploy-key` (overrideable via `GITHUB_DEPLOY_KEY_SECRET_NAME`):
    ```bash
    gcloud secrets create github-deploy-key --replication-policy="automatic" --project=<YOUR_GCP_PROJECT_ID>
-   gcloud secrets versions add github-deploy-key --data-file=~/.ssh/experthub_deploy_key --project=<YOUR_GCP_PROJECT_ID>
+   gcloud secrets versions add github-deploy-key --data-file=~/.ssh/feedbackloop_deploy_key --project=<YOUR_GCP_PROJECT_ID>
    ```
 3. If the secret is missing or contains a placeholder value, the Auditor Agent safely returns the generated OKF rules with an actionable error message without leaking any temporary key files.
 

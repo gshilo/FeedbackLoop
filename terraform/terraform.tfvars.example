@@ -1,4 +1,4 @@
-# Example Terraform variable configuration for Experthub demo
+# Example Terraform variable configuration for FeedbackLoop demo
 # Copy to terraform.tfvars and fill in your project ID and OKF GitHub repository.
 #
 # Prerequisites before running Terraform:
@@ -9,13 +9,13 @@
 #        gcloud secrets versions add github-deploy-key --data-file=/path/to/id_ed25519 --project=<YOUR_PROJECT_ID>
 
 project_id                     = "your-gcp-project-id"
-okf_github_repo                = "your-org/your-okf-repo" # Required: 'owner/repo' or full GitHub SSH/HTTPS URL (must have 'main' and 'new_version' branches)
+okf_github_repo                = "your-org/feedbackloop-context" # Required: 'owner/repo' or full GitHub SSH/HTTPS URL (must have 'main' and 'new_version' branches)
 region                         = "us-central1"
 bq_location                    = "US"
 use_existing_service_account   = true
 existing_service_account_email = "" # Leave empty to auto-resolve <PROJECT_NUMBER>-compute@developer.gserviceaccount.com
 artifact_repo                  = "cloud-run-source-deploy"
-service_name                   = "experthub-frontend"
+service_name                   = "feedbackloop-frontend"
 github_deploy_key_secret_name  = "github-deploy-key" # Optional: pre-created Secret Manager secret name
 customer_service_agent_id      = "" # Populate if already deployed or leave blank
 customer_agent_id              = "" # Populate if already deployed or leave blank

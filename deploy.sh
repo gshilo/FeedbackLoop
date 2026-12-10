@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # deploy.sh
-# Pure shell deployment script for the ApexHome & Electro (ExpertHub) demo.
+# Pure shell deployment script for the ApexHome & Electro (FeedbackLoop) demo.
 # Zero-Terraform equivalent of deploy_terraform.sh + terraform/main.tf.
 # Supports both brand-new empty GCP projects and idempotent re-runs.
 # ==============================================================================
@@ -28,7 +28,7 @@ GITHUB_DEPLOY_KEY_SECRET_ARG=""
 # Service Account parameters (parity with terraform/variables.tf)
 CREATE_SA=false
 EXISTING_SA_EMAIL=""
-SERVICE_ACCOUNT_ID="experthub-app-sa"
+SERVICE_ACCOUNT_ID="feedbackloop-app-sa"
 
 # Cloud Run access parameters (parity with terraform/variables.tf)
 INVOKER_IAM_DISABLED=true
@@ -40,7 +40,7 @@ print_usage() {
     cat <<'EOF'
 Usage: ./deploy.sh --okf-repo <owner/repo|url> [OPTIONS]
 
-Pure shell deployment script for ExpertHub (no Terraform required).
+Pure shell deployment script for FeedbackLoop (no Terraform required).
 Requires only: gcloud, bq, python3.
 
 Required:
@@ -52,7 +52,7 @@ Options:
       --region REGION                   GCP region for Cloud Run, Artifact Registry, and Vertex AI (default: us-central1)
       --bq-location LOCATION            BigQuery dataset & connection location (default: US)
       --artifact-repo REPO              Artifact Registry Docker repository ID (default: cloud-run-source-deploy)
-      --service-name NAME               Cloud Run frontend service name (default: experthub-frontend)
+      --service-name NAME               Cloud Run frontend service name (default: feedbackloop-frontend)
       --frontend-image URI              Pre-built container image URI for Cloud Run (skips Cloud Build when set)
       --github-deploy-key-secret NAME   Pre-existing Secret Manager secret name for GitHub SSH deploy key
                                         (defaults to GITHUB_DEPLOY_KEY_SECRET_NAME env var or 'github-deploy-key')
@@ -60,7 +60,7 @@ Options:
 Service Account Options:
       --service-account EMAIL           Existing service account email for Cloud Run (defaults to Compute Engine default SA)
       --create-service-account          Create and use a dedicated service account instead of the default Compute Engine SA
-      --service-account-id ID           Service account ID when --create-service-account is set (default: experthub-app-sa)
+      --service-account-id ID           Service account ID when --create-service-account is set (default: feedbackloop-app-sa)
 
 Cloud Run Access Options:
       --allow-public-allusers           Bind roles/run.invoker to allUsers (default: false)
@@ -319,7 +319,7 @@ fi
 REGION="${REGION:-${GCP_REGION:-us-central1}}"
 BQ_LOCATION="${BQ_LOCATION:-${BQ_LOCATION_ENV:-US}}"
 ARTIFACT_REPO="${ARTIFACT_REPO:-cloud-run-source-deploy}"
-SERVICE_NAME="${SERVICE_NAME:-experthub-frontend}"
+SERVICE_NAME="${SERVICE_NAME:-feedbackloop-frontend}"
 
 OKF_GITHUB_REPO_RESOLVED="${OKF_REPO_ARG:-${OKF_GITHUB_REPO:-}}"
 if [[ -z "${OKF_GITHUB_REPO_RESOLVED}" ]]; then
@@ -356,23 +356,73 @@ if [[ "${DRY_RUN}" == "false" ]]; then
     fi
 fi
 
+compute_build_revision_hash() {
+    python3 - "${SCRIPT_DIR}" <<'PYEOF'
+import hashlib, json, os, sys
+root = sys.argv[1]
+files = {
+    "dockerfile_sha": "Dockerfile",
+    "app_sha": "frontend/app.py",
+    "frontend_reqs_sha": "frontend/requirements.txt",
+    "template_sha": "frontend/templates/index.html",
+    "auditor_sha": "auditor_agent/agent.py",
+    "customer_service_sha": "customer_service_agent/agent.py",
+    "customer_sha": "customer_agent/agent.py",
+    "frontend_agent_md_sha": "frontend/AGENT.md",
+    "cs_agent_md_sha": "customer_service_agent/AGENT.md",
+    "customer_agent_md_sha": "customer_agent/AGENT.md",
+    "auditor_agent_md_sha": "auditor_agent/AGENT.md",
+}
+hashes = {}
+for key, rel in files.items():
+    path = os.path.join(root, rel)
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            hashes[key] = hashlib.sha256(f.read()).hexdigest()
+    else:
+        hashes[key] = ""
+# Match Terraform's sha256(jsonencode(...)) compact JSON formatting (no whitespace)
+print(hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest())
+PYEOF
+}
+
+DEFAULT_COMPUTE_SA_EMAIL="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 if [[ "${CREATE_SA}" == "true" ]]; then
     APP_SA_EMAIL="${SERVICE_ACCOUNT_ID}@${ACTIVE_PROJECT}.iam.gserviceaccount.com"
 elif [[ -n "${EXISTING_SA_EMAIL}" ]]; then
     APP_SA_EMAIL="${EXISTING_SA_EMAIL}"
 else
-    APP_SA_EMAIL="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+    APP_SA_EMAIL="${DEFAULT_COMPUTE_SA_EMAIL}"
 fi
 
 AIPLATFORM_SA_EMAIL="service-${PROJECT_NUMBER}@gcp-sa-aiplatform.iam.gserviceaccount.com"
 REASONING_ENGINE_SA_EMAIL="service-${PROJECT_NUMBER}@gcp-sa-aiplatform-re.iam.gserviceaccount.com"
 IAP_SA_EMAIL="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
 
-# Auto-detect whether frontend image exists in Artifact Registry
+BUILD_REVISION_HASH="$(compute_build_revision_hash)"
+
+# Auto-detect whether frontend image needs to be built (missing in Artifact Registry OR source hash changed)
 if [[ "${DRY_RUN}" == "false" && -z "${FRONTEND_IMAGE}" && "${BUILD_IMAGE}" == "false" ]]; then
     if ! gcloud artifacts docker images describe "${TARGET_IMAGE_URI}" --project="${ACTIVE_PROJECT}" --quiet </dev/null >/dev/null 2>&1; then
         echo "[INFO] Container image '${TARGET_IMAGE_URI}' not found in Artifact Registry. Enabling Cloud Build (--build-image)."
         BUILD_IMAGE=true
+    else
+        EXISTING_SERVICE_JSON="$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --project="${ACTIVE_PROJECT}" --format=json --quiet </dev/null 2>/dev/null || echo "")"
+        if [[ -n "${EXISTING_SERVICE_JSON}" ]]; then
+            DEPLOYED_BUILD_HASH="$(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    envs = d.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("env", [])
+    print(next((e.get("value", "") for e in envs if e.get("name") == "BUILD_REVISION_HASH"), ""))
+except Exception:
+    print("")
+' <<< "${EXISTING_SERVICE_JSON}")"
+            if [[ -n "${DEPLOYED_BUILD_HASH}" && "${DEPLOYED_BUILD_HASH}" != "${BUILD_REVISION_HASH}" ]]; then
+                echo "[INFO] Frontend/agent source files changed since deployed revision (${DEPLOYED_BUILD_HASH:0:12} -> ${BUILD_REVISION_HASH:0:12}). Enabling Cloud Build (--build-image)."
+                BUILD_IMAGE=true
+            fi
+        fi
     fi
 fi
 
@@ -455,7 +505,8 @@ if [[ "${AUTO_APPROVE}" == "false" ]]; then
 fi
 
 export GOOGLE_CLOUD_PROJECT="${ACTIVE_PROJECT}"
-gcloud config set project "${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1 || true
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+gcloud config set project "${ACTIVE_PROJECT}" --quiet </dev/null >/dev/null 2>&1 || true
 
 # ==============================================================================
 # Helper functions
@@ -490,7 +541,7 @@ bind_project_role() {
         --member="${member}" \
         --role="${role}" \
         --condition=None \
-        --quiet >/dev/null
+        --quiet </dev/null >/dev/null
 }
 
 bind_secret_accessor() {
@@ -500,7 +551,43 @@ bind_secret_accessor() {
         --member="${member}" \
         --role="roles/secretmanager.secretAccessor" \
         --condition=None \
-        --quiet >/dev/null
+        --quiet </dev/null >/dev/null
+}
+
+# Materializes a Google-managed service agent (e.g. aiplatform.googleapis.com, iap.googleapis.com)
+# directly via the Service Usage REST API so 'gcloud beta' component installation is never required.
+ensure_service_identity() {
+    local service_name="$1"
+    python3 - "${ACTIVE_PROJECT}" "${service_name}" <<'PYEOF' || true
+import json, subprocess, sys, time, urllib.request
+proj, svc = sys.argv[1], sys.argv[2]
+try:
+    tok = subprocess.check_output(["gcloud", "auth", "print-access-token"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True).strip()
+    if not tok or tok == "fake-token":
+        sys.exit(0)
+    url = f"https://serviceusage.googleapis.com/v1beta1/projects/{proj}/services/{svc}:generateServiceIdentity"
+    req = urllib.request.Request(
+        url,
+        data=b"{}",
+        method="POST",
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        op = json.loads(resp.read().decode("utf-8"))
+    op_name = op.get("name", "")
+    for _ in range(15):
+        if op.get("done") or not op_name or "DONE_OPERATION" in op_name:
+            break
+        time.sleep(2)
+        poll_req = urllib.request.Request(
+            f"https://serviceusage.googleapis.com/v1/{op_name}",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        with urllib.request.urlopen(poll_req, timeout=15) as poll_resp:
+            op = json.loads(poll_resp.read().decode("utf-8"))
+except Exception:
+    pass
+PYEOF
 }
 
 bind_reasoning_engine_iam() {
@@ -532,17 +619,27 @@ HAS_REASONING_ENGINES="false"
 resolve_agent_ids() {
     local parsed
     parsed="$(python3 - "${ACTIVE_PROJECT}" "${REGION}" <<'PYEOF'
-import json, subprocess, sys, urllib.request
+import json, subprocess, sys, urllib.parse, urllib.request
 proj = sys.argv[1]
 region = sys.argv[2]
 try:
     tok = subprocess.check_output(["gcloud", "auth", "print-access-token"], stderr=subprocess.DEVNULL, text=True).strip()
-    url = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{proj}/locations/{region}/reasoningEngines"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        d = json.loads(resp.read().decode("utf-8"))
-    engines = d.get("reasoningEngines", [])
-    has_re = "true" if "reasoningEngines" in d else "false"
+    base_url = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{proj}/locations/{region}/reasoningEngines"
+    engines = []
+    page_token = ""
+    saw_field = False
+    while True:
+        url = f"{base_url}?{urllib.parse.urlencode({'pageToken': page_token})}" if page_token else base_url
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        if "reasoningEngines" in d:
+            saw_field = True
+            engines.extend(d.get("reasoningEngines", []))
+        page_token = d.get("nextPageToken", "")
+        if not page_token:
+            break
+    has_re = "true" if saw_field and len(engines) > 0 else "false"
     by_name = {r.get("displayName"): r.get("name", "").split("/")[-1] for r in engines if r.get("displayName")}
     print(f"{has_re}|{by_name.get('customer_service_agent','')}|{by_name.get('customer_agent','')}|{by_name.get('auditor_agent','')}")
 except Exception:
@@ -552,27 +649,60 @@ PYEOF
     IFS='|' read -r HAS_REASONING_ENGINES CS_AGENT_ID CUST_AGENT_ID AUD_AGENT_ID <<< "${parsed}"
 }
 
+compute_agent_reqs_hash() {
+    python3 - "${SCRIPT_DIR}" <<'PYEOF'
+import hashlib, json, os, sys
+root = sys.argv[1]
+rels = [
+    "customer_service_agent/requirements.txt",
+    "customer_agent/requirements.txt",
+    "auditor_agent/requirements.txt",
+]
+hashes = {}
+for rel in rels:
+    p = os.path.join(root, rel)
+    hashes[rel] = hashlib.sha256(open(p, "rb").read()).hexdigest() if os.path.isfile(p) else ""
+print(hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest())
+PYEOF
+}
+
 AGENT_PYTHON=""
 prepare_agent_python() {
-    # 1. Reuse existing .venv if it already has adk + vertexai
-    if [[ -x "${SCRIPT_DIR}/.venv/bin/python3" && -x "${SCRIPT_DIR}/.venv/bin/adk" ]]; then
-        if "${SCRIPT_DIR}/.venv/bin/python3" -c "import vertexai" >/dev/null 2>&1; then
-            echo "[OK] Reusing existing .venv Python & ADK CLI"
-            AGENT_PYTHON="${SCRIPT_DIR}/.venv/bin/python3"
-            return 0
+    local reqs_hash
+    reqs_hash="$(compute_agent_reqs_hash)"
+    local stamp_file="${SCRIPT_DIR}/.venv/.feedbackloop_reqs_sha"
+    local import_check="import vertexai, google.adk.cli.cli_tools_click, google.cloud.bigquery, google.cloud.secretmanager, google.genai"
+
+    # 1. Reuse existing .venv if healthy, all required packages import, and requirements.txt hashes match
+    if [[ -x "${SCRIPT_DIR}/.venv/bin/python3" && -x "${SCRIPT_DIR}/.venv/bin/pip" && -x "${SCRIPT_DIR}/.venv/bin/adk" ]]; then
+        if "${SCRIPT_DIR}/.venv/bin/python3" -c "${import_check}" >/dev/null 2>&1; then
+            local recorded_hash=""
+            if [[ -f "${stamp_file}" ]]; then
+                recorded_hash="$(cat "${stamp_file}" 2>/dev/null || echo "")"
+            else
+                printf '%s\n' "${reqs_hash}" > "${stamp_file}"
+                recorded_hash="${reqs_hash}"
+            fi
+            if [[ "${recorded_hash}" == "${reqs_hash}" ]]; then
+                echo "[OK] Reusing existing .venv Python & ADK CLI"
+                AGENT_PYTHON="${SCRIPT_DIR}/.venv/bin/python3"
+                return 0
+            fi
+            echo "--> Agent requirements.txt changed; updating .venv packages..."
         fi
     fi
 
-    # 2. Reuse system/active environment if adk + vertexai are already installed (zero extra disk usage)
-    if command -v adk >/dev/null 2>&1 && python3 -c "import vertexai" >/dev/null 2>&1; then
+    # 2. Reuse system/active environment if .venv is absent and both ADK CLI + all Python deps are installed
+    if [[ ! -d "${SCRIPT_DIR}/.venv" ]] && command -v adk >/dev/null 2>&1 && python3 -c "${import_check}" >/dev/null 2>&1; then
         echo "[OK] Reusing pre-installed Python & ADK CLI from PATH (no .venv needed)"
         AGENT_PYTHON="$(command -v python3)"
         return 0
     fi
 
-    # 3. Fallback: create .venv and install with --no-cache-dir to minimize disk usage
+    # 3. Create (or self-heal partial) .venv and install with --no-cache-dir
     echo "--> Preparing lightweight .venv for Vertex AI Agent Engine deployment (--no-cache-dir)..."
-    if [[ ! -x "${SCRIPT_DIR}/.venv/bin/python3" ]]; then
+    if [[ ! -x "${SCRIPT_DIR}/.venv/bin/python3" || ! -x "${SCRIPT_DIR}/.venv/bin/pip" ]]; then
+        rm -rf "${SCRIPT_DIR}/.venv"
         python3 -m venv "${SCRIPT_DIR}/.venv"
     fi
     PIP_NO_CACHE_DIR=1 "${SCRIPT_DIR}/.venv/bin/pip" install --no-cache-dir -q --upgrade pip
@@ -580,37 +710,9 @@ prepare_agent_python() {
         -r "${SCRIPT_DIR}/customer_service_agent/requirements.txt" \
         -r "${SCRIPT_DIR}/customer_agent/requirements.txt" \
         -r "${SCRIPT_DIR}/auditor_agent/requirements.txt"
+    printf '%s\n' "${reqs_hash}" > "${stamp_file}"
     AGENT_PYTHON="${SCRIPT_DIR}/.venv/bin/python3"
     echo "[OK] Agent deployment environment ready"
-}
-
-compute_build_revision_hash() {
-    python3 - "${SCRIPT_DIR}" <<'PYEOF'
-import hashlib, json, os, sys
-root = sys.argv[1]
-files = {
-    "dockerfile_sha": "Dockerfile",
-    "app_sha": "frontend/app.py",
-    "frontend_reqs_sha": "frontend/requirements.txt",
-    "template_sha": "frontend/templates/index.html",
-    "auditor_sha": "auditor_agent/agent.py",
-    "customer_service_sha": "customer_service_agent/agent.py",
-    "customer_sha": "customer_agent/agent.py",
-    "frontend_agent_md_sha": "frontend/AGENT.md",
-    "cs_agent_md_sha": "customer_service_agent/AGENT.md",
-    "customer_agent_md_sha": "customer_agent/AGENT.md",
-    "auditor_agent_md_sha": "auditor_agent/AGENT.md",
-}
-hashes = {}
-for key, rel in files.items():
-    path = os.path.join(root, rel)
-    if os.path.isfile(path):
-        with open(path, "rb") as f:
-            hashes[key] = hashlib.sha256(f.read()).hexdigest()
-    else:
-        hashes[key] = ""
-print(hashlib.sha256(json.dumps(hashes, sort_keys=True).encode("utf-8")).hexdigest())
-PYEOF
 }
 
 # ==============================================================================
@@ -654,8 +756,8 @@ if [[ "${CREATE_SA}" == "true" ]]; then
         echo "    Creating dedicated service account '${SERVICE_ACCOUNT_ID}'..."
         run_create_idempotent "Service account '${APP_SA_EMAIL}'" \
             gcloud iam service-accounts create "${SERVICE_ACCOUNT_ID}" \
-                --display-name="Experthub Application Service Account" \
-                --description="Dedicated service account for Experthub Cloud Run and Vertex AI agents" \
+                --display-name="FeedbackLoop Application Service Account" \
+                --description="Dedicated service account for FeedbackLoop Cloud Run and Vertex AI agents" \
                 --project="${ACTIVE_PROJECT}" \
                 --quiet
     else
@@ -679,11 +781,26 @@ done
 bind_secret_accessor "serviceAccount:${APP_SA_EMAIL}"
 echo "[OK] Application Service Account (${APP_SA_EMAIL}) IAM roles configured"
 
+# If using a custom App SA while Cloud Build is enabled, ensure the default Compute Engine SA
+# (used by 'gcloud builds submit') also has Cloud Build & Artifact Registry permissions.
+if [[ "${BUILD_IMAGE}" == "true" && -z "${FRONTEND_IMAGE}" && "${APP_SA_EMAIL}" != "${DEFAULT_COMPUTE_SA_EMAIL}" ]]; then
+    if gcloud iam service-accounts describe "${DEFAULT_COMPUTE_SA_EMAIL}" --project="${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1; then
+        CLOUD_BUILD_SA_ROLES=(
+            "roles/serviceusage.serviceUsageConsumer"
+            "roles/storage.admin"
+            "roles/artifactregistry.writer"
+            "roles/logging.logWriter"
+            "roles/cloudbuild.builds.builder"
+        )
+        for cb_role in "${CLOUD_BUILD_SA_ROLES[@]}"; do
+            bind_project_role "serviceAccount:${DEFAULT_COMPUTE_SA_EMAIL}" "${cb_role}"
+        done
+        echo "[OK] Cloud Build default service account (${DEFAULT_COMPUTE_SA_EMAIL}) IAM configured"
+    fi
+fi
+
 # Ensure Vertex AI Service Identity exists and grant Service Usage Consumer
-gcloud beta services identity create \
-    --service=aiplatform.googleapis.com \
-    --project="${ACTIVE_PROJECT}" \
-    --quiet >/dev/null 2>&1 || true
+ensure_service_identity "aiplatform.googleapis.com"
 bind_project_role "serviceAccount:${AIPLATFORM_SA_EMAIL}" "roles/serviceusage.serviceUsageConsumer"
 echo "[OK] Vertex AI Service Agent (${AIPLATFORM_SA_EMAIL}) IAM configured"
 
@@ -699,7 +816,7 @@ if ! bq --project_id="${ACTIVE_PROJECT}" show --dataset "${ACTIVE_PROJECT}:agent
         bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
             --dataset \
             --description="Telemetry dataset populated by ADK 2.0 Agent Analytics Plugin" \
-            --label="app:experthub" \
+            --label="app:feedbackloop" \
             --label="component:telemetry" \
             "${ACTIVE_PROJECT}:agent_telemetry"
 else
@@ -712,7 +829,7 @@ if ! bq --project_id="${ACTIVE_PROJECT}" show --dataset "${ACTIVE_PROJECT}:demo"
         bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
             --dataset \
             --description="Customer ratings and feedback dataset for ApexHome & Electro demo" \
-            --label="app:experthub" \
+            --label="app:feedbackloop" \
             --label="component:ratings" \
             "${ACTIVE_PROJECT}:demo"
 else
@@ -725,7 +842,7 @@ if ! bq --project_id="${ACTIVE_PROJECT}" show "${ACTIVE_PROJECT}:demo.customer_r
         bq --project_id="${ACTIVE_PROJECT}" mk \
             --table \
             --description="Customer post-conversation evaluation ratings (1-5) and feedback" \
-            --label="app:experthub" \
+            --label="app:feedbackloop" \
             "${ACTIVE_PROJECT}:demo.customer_ratings" \
             "customer_id:INTEGER,customer_name:STRING,rating:INTEGER,description:STRING,timestamp:DATETIME"
 else
@@ -768,8 +885,8 @@ if ! gcloud artifacts repositories describe "${ARTIFACT_REPO}" --location="${REG
             --repository-format=docker \
             --location="${REGION}" \
             --project="${ACTIVE_PROJECT}" \
-            --description="Docker repository for Experthub Cloud Run frontend" \
-            --labels="app=experthub" \
+            --description="Docker repository for FeedbackLoop Cloud Run frontend" \
+            --labels="app=feedbackloop" \
             --quiet
 else
     echo "    Artifact Registry repository '${ARTIFACT_REPO}' already exists."
@@ -777,10 +894,22 @@ fi
 
 if [[ "${BUILD_IMAGE}" == "true" && -z "${FRONTEND_IMAGE}" ]]; then
     echo "    Building and pushing frontend container image via Cloud Build..."
-    gcloud builds submit \
-        --project="${ACTIVE_PROJECT}" \
-        --tag="${TARGET_IMAGE_URI}" \
-        "${SCRIPT_DIR}"
+    CB_ATTEMPTS=3
+    for (( cb_try=1; cb_try<=CB_ATTEMPTS; cb_try++ )); do
+        if gcloud builds submit \
+            --project="${ACTIVE_PROJECT}" \
+            --tag="${TARGET_IMAGE_URI}" \
+            "${SCRIPT_DIR}"; then
+            break
+        fi
+        if [[ ${cb_try} -lt ${CB_ATTEMPTS} ]]; then
+            echo "    [WARN] Cloud Build attempt ${cb_try}/${CB_ATTEMPTS} failed (IAM propagation may still be in progress on a new project). Retrying in 20s..." >&2
+            sleep 20
+        else
+            echo "Error: Cloud Build failed after ${CB_ATTEMPTS} attempts." >&2
+            exit 1
+        fi
+    done
     echo "[OK] Built and pushed ${TARGET_IMAGE_URI}"
 else
     echo "[OK] Using frontend container image: ${FRONTEND_IMAGE_URL}"
@@ -833,7 +962,22 @@ else
 fi
 
 resolve_agent_ids
-if [[ "${DEPLOY_AGENTS}" == "false" && "${HAS_REASONING_ENGINES}" == "true" ]]; then
+if [[ "${DEPLOY_AGENTS}" == "true" ]]; then
+    for (( id_try=1; id_try<=3; id_try++ )); do
+        if [[ -n "${CS_AGENT_ID}" && -n "${CUST_AGENT_ID}" && -n "${AUD_AGENT_ID}" ]]; then
+            break
+        fi
+        sleep 3
+        resolve_agent_ids
+    done
+    if [[ -z "${CS_AGENT_ID}" || -z "${CUST_AGENT_ID}" || -z "${AUD_AGENT_ID}" ]]; then
+        echo "Error: Failed to resolve all three Vertex AI Agent Engine IDs after deployment:" >&2
+        echo "  customer_service_agent: ${CS_AGENT_ID:-<missing>}" >&2
+        echo "  customer_agent:         ${CUST_AGENT_ID:-<missing>}" >&2
+        echo "  auditor_agent:          ${AUD_AGENT_ID:-<missing>}" >&2
+        exit 1
+    fi
+elif [[ "${HAS_REASONING_ENGINES}" == "true" ]]; then
     bind_reasoning_engine_iam
 fi
 
@@ -848,8 +992,6 @@ echo "    auditor_agent:          ${AUD_AGENT_ID:-<not found>}"
 echo ""
 echo "--> Step 6/6: Deploying Cloud Run frontend service '${SERVICE_NAME}'..."
 
-BUILD_REVISION_HASH="$(compute_build_revision_hash)"
-
 ENV_VARS_LIST=(
     "GOOGLE_CLOUD_PROJECT=${ACTIVE_PROJECT}"
     "GCP_REGION=${REGION}"
@@ -863,7 +1005,7 @@ ENV_VARS_LIST=(
     "AUDITOR_AGENT_ID=${AUD_AGENT_ID}"
     "BUILD_REVISION_HASH=${BUILD_REVISION_HASH}"
 )
-ENV_VARS_CSV="$(IFS=','; echo "${ENV_VARS_LIST[*]}")"
+ENV_VARS_SPEC="^|^$(IFS='|'; echo "${ENV_VARS_LIST[*]}")"
 
 RUN_DEPLOY_ARGS=(
     "${SERVICE_NAME}"
@@ -872,33 +1014,31 @@ RUN_DEPLOY_ARGS=(
     --image="${FRONTEND_IMAGE_URL}"
     --service-account="${APP_SA_EMAIL}"
     --port=8080
-    --cpu=1
+    --cpu=1000m
     --memory=512Mi
     --no-cpu-throttling
     --timeout=300
     --max-instances=100
     --ingress=all
-    --labels="app=experthub,component=frontend"
-    --set-env-vars="${ENV_VARS_CSV}"
+    --startup-probe="periodSeconds=240,timeoutSeconds=240,failureThreshold=1,tcpSocket.port=8080"
+    --labels="app=feedbackloop,component=frontend"
+    --set-env-vars="${ENV_VARS_SPEC}"
     --quiet
 )
 
 if [[ "${ENABLE_IAP}" == "true" ]]; then
-    RUN_DEPLOY_ARGS+=(--iap --no-allow-unauthenticated)
-    gcloud beta run deploy "${RUN_DEPLOY_ARGS[@]}"
+    RUN_DEPLOY_ARGS+=(--iap --invoker-iam-check --no-allow-unauthenticated)
+    gcloud run deploy "${RUN_DEPLOY_ARGS[@]}"
 
     echo "    Configuring IAP service identity and access bindings..."
-    gcloud beta services identity create \
-        --service=iap.googleapis.com \
-        --project="${ACTIVE_PROJECT}" \
-        --quiet >/dev/null 2>&1 || true
+    ensure_service_identity "iap.googleapis.com"
 
     gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
         --project="${ACTIVE_PROJECT}" \
         --region="${REGION}" \
         --member="serviceAccount:${IAP_SA_EMAIL}" \
         --role="roles/run.invoker" \
-        --quiet >/dev/null
+        --quiet </dev/null >/dev/null
 
     for member in "${IAP_MEMBERS[@]}"; do
         gcloud iap web add-iam-policy-binding \
@@ -913,6 +1053,8 @@ if [[ "${ENABLE_IAP}" == "true" ]]; then
 else
     if [[ "${INVOKER_IAM_DISABLED}" == "true" ]]; then
         RUN_DEPLOY_ARGS+=(--no-invoker-iam-check)
+    else
+        RUN_DEPLOY_ARGS+=(--invoker-iam-check)
     fi
     if [[ "${ALLOW_PUBLIC_ALLUSERS}" == "true" ]]; then
         RUN_DEPLOY_ARGS+=(--allow-unauthenticated)
@@ -936,10 +1078,13 @@ echo "========================================================================"
 echo " Deployment Successfully Completed!"
 echo "========================================================================"
 echo "Public Cloud Run Frontend URL: ${FRONTEND_URL}"
+echo "Cloud Run Service Name:        ${SERVICE_NAME}"
 echo "Service Account:               ${APP_SA_EMAIL}"
+echo "OKF GitHub Repo:               ${OKF_GITHUB_REPO_RESOLVED}"
+echo "Secret Manager Deploy Key:     projects/${PROJECT_NUMBER}/secrets/${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}"
 echo "BigQuery Datasets:             ${ACTIVE_PROJECT}:agent_telemetry, ${ACTIVE_PROJECT}:demo"
 echo "Customer Ratings Table:        ${ACTIVE_PROJECT}:demo.customer_ratings"
-echo "BigQuery Gemini Connection:    ${ACTIVE_PROJECT}.${BQ_LOCATION}.gemini"
+echo "BigQuery Gemini Connection:    projects/${ACTIVE_PROJECT}/locations/${BQ_LOCATION}/connections/gemini"
 echo "Artifact Registry Repo:        ${REGION}-docker.pkg.dev/${ACTIVE_PROJECT}/${ARTIFACT_REPO}"
 echo "Vertex AI Agent IDs:"
 echo "  customer_service_agent:      ${CS_AGENT_ID:-N/A}"

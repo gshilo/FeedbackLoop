@@ -20,14 +20,14 @@ def _ensure_venv() -> None:
     except ImportError:
         pass
 
-    if os.environ.get("_EXPERTHUB_VENV_REEXEC") == "1":
+    if os.environ.get("_FEEDBACKLOOP_VENV_REEXEC") == "1":
         return
 
     repo_root = Path(__file__).resolve().parent.parent
     venv_python = repo_root / ".venv" / "bin" / "python3"
     if venv_python.is_file() and os.access(venv_python, os.X_OK):
         env = os.environ.copy()
-        env["_EXPERTHUB_VENV_REEXEC"] = "1"
+        env["_FEEDBACKLOOP_VENV_REEXEC"] = "1"
         os.execve(str(venv_python), [str(venv_python), *sys.argv], env)
 
 
@@ -108,21 +108,28 @@ def _ensure_service_agent_iam(project: str) -> None:
         if res.returncode != 0 or not project_number:
             return
 
-        subprocess.run(
-            [
-                "gcloud",
-                "beta",
-                "services",
-                "identity",
-                "create",
-                "--service=aiplatform.googleapis.com",
-                f"--project={project}",
-                "--quiet",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            tok_res = subprocess.run(
+                ["gcloud", "auth", "print-access-token"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            tok = tok_res.stdout.strip()
+            if tok_res.returncode == 0 and tok:
+                id_url = (
+                    f"https://serviceusage.googleapis.com/v1beta1/projects/{project}"
+                    "/services/aiplatform.googleapis.com:generateServiceIdentity"
+                )
+                id_req = urllib.request.Request(
+                    id_url,
+                    data=b"{}",
+                    method="POST",
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                )
+                urllib.request.urlopen(id_req, timeout=15).read()
+        except Exception:
+            pass
 
         aip_sa = f"service-{project_number}@gcp-sa-aiplatform.iam.gserviceaccount.com"
         re_sa = f"service-{project_number}@gcp-sa-aiplatform-re.iam.gserviceaccount.com"
@@ -146,11 +153,15 @@ def _ensure_service_agent_iam(project: str) -> None:
 
         required_pairs = [
             (aip_sa, "roles/serviceusage.serviceUsageConsumer"),
+            (re_sa, "roles/aiplatform.user"),
             (re_sa, "roles/serviceusage.serviceUsageConsumer"),
             (re_sa, "roles/bigquery.dataEditor"),
             (re_sa, "roles/bigquery.jobUser"),
+            (re_sa, "roles/bigquery.connectionUser"),
             (re_sa, "roles/secretmanager.secretAccessor"),
             (re_sa, "roles/storage.objectAdmin"),
+            (re_sa, "roles/cloudtrace.agent"),
+            (re_sa, "roles/logging.logWriter"),
         ]
 
         added_any = False
