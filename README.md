@@ -1,6 +1,6 @@
-# Self-Improving Agent Feedback Loop & Dynamic Context Demonstration
+# FeedbackLoop: Self-Improving Agent Feedback Loop & Dynamic Context Demonstration
 
-An end-to-end, enterprise-grade demonstration of an **Autonomous Agent Feedback Loop and Self-Improving Agent System** built with **Google Agent Development Kit (ADK 2.0)**, **Gemini 3.8 Flash**, **Vertex AI Agent Engine**, **BigQuery**, **Cloud Secret Manager**, and **Cloud Run** for an electronics and home appliances e-commerce platform (**ApexHome & Electro**).
+**FeedbackLoop** is an end-to-end, enterprise-grade demonstration of an **Autonomous Agent Feedback Loop and Self-Improving Agent System** built with **Google Agent Development Kit (ADK 2.0)**, **Gemini 3.8 Flash**, **Vertex AI Agent Engine**, **BigQuery**, **Cloud Secret Manager**, and **Cloud Run** for an electronics and home appliances e-commerce platform (**ApexHome & Electro**).
 
 > [!IMPORTANT]
 > **Agent Engine Logging & Observability Requirements:** In order to enable logging, telemetry, and Observability settings in Vertex AI Agent Engine (preventing the "Observability settings are not available for this agent" error), ensure all agents use `google-cloud-aiplatform[agent_engines]` ≥ v1.126.1 and `google-adk` ≥ v1.18.0, and are deployed with `--otel_to_cloud` / `GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true`.
@@ -155,7 +155,7 @@ google-adk>=1.18.0
    source .venv/bin/activate
 
    export YOUR_GCP_PROJECT_ID="my-gcp-project-id"
-   export YOUR_OKF_GITHUB_REPO="my-org/experthub-context"   # owner/repo or SSH/HTTPS URL
+   export YOUR_OKF_GITHUB_REPO="my-org/feedbackloop-context"   # owner/repo or SSH/HTTPS URL
 
    export GOOGLE_CLOUD_PROJECT="$YOUR_GCP_PROJECT_ID"
    export OKF_GITHUB_REPO="$YOUR_OKF_GITHUB_REPO"
@@ -205,7 +205,7 @@ First, export your target Google Cloud Project ID and OKF GitHub repository (`ow
 
 ```bash
 export YOUR_GCP_PROJECT_ID="my-gcp-project-id"
-export YOUR_OKF_GITHUB_REPO="my-github-user/experthub-context"
+export YOUR_OKF_GITHUB_REPO="my-github-user/feedbackloop-context"
 ```
 
 #### Step 1: Create (or Select) a GCP Project, Enable Billing & Authenticate
@@ -214,7 +214,7 @@ Create a new GCP project (or pick an existing empty one), link it to a billing a
 
 ```bash
 # Optional: create a brand-new GCP project
-gcloud projects create "$YOUR_GCP_PROJECT_ID" --name="ExpertHub Demo"
+gcloud projects create "$YOUR_GCP_PROJECT_ID" --name="FeedbackLoop Demo"
 
 # Set your active project (ensure billing is linked to this project!)
 gcloud config set project "$YOUR_GCP_PROJECT_ID"
@@ -239,19 +239,19 @@ gcloud auth application-default login
 
 #### Step 2: Create the OKF GitHub Repository & Register an `ed25519` SSH Deploy Key
 
-ExpertHub stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (both the initial push in Step 3 and the deployed agents authenticate over SSH using the deploy key).
+FeedbackLoop stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (both the initial push in Step 3 and the deployed agents authenticate over SSH using the deploy key).
 
 1. Create a new empty repository on GitHub matching `$YOUR_OKF_GITHUB_REPO` (without initializing a README, e.g. `https://github.com/$YOUR_OKF_GITHUB_REPO`).
 2. Generate a dedicated `ed25519` SSH key pair and display the public key:
 
 ```bash
-ssh-keygen -t ed25519 -C "experthub-deploy-key" -f ~/.ssh/experthub_deploy_key -N ""
-cat ~/.ssh/experthub_deploy_key.pub
+ssh-keygen -t ed25519 -C "feedbackloop-deploy-key" -f ~/.ssh/feedbackloop_deploy_key -N ""
+cat ~/.ssh/feedbackloop_deploy_key.pub
 ```
 
 3. In your OKF GitHub repository (`https://github.com/$YOUR_OKF_GITHUB_REPO/settings/keys`):
    * Open **Settings → Deploy keys → Add deploy key**.
-   * Give it a title (e.g., `experthub-agent-deploy-key`) and paste the full output of `~/.ssh/experthub_deploy_key.pub`.
+   * Give it a title (e.g., `feedbackloop-agent-deploy-key`) and paste the full output of `~/.ssh/feedbackloop_deploy_key.pub`.
    * Check **Allow write access** (required for pushing the initial branches and so the Auditor Agent can push proposed OKF rules to `new_version`).
    * Click **Add key**.
 
@@ -264,16 +264,16 @@ Initialize the repository locally with both required branches (`main` for approv
 git config --global user.name "<YOUR_NAME>"
 git config --global user.email "<YOUR_EMAIL>"
 
-mkdir -p experthub-context && cd experthub-context
+mkdir -p feedbackloop-context && cd feedbackloop-context
 git init -b main
 touch dynamic_context.md
 git add dynamic_context.md
 git commit -m "Initialize OKF dynamic context"
 git remote add origin "git@github.com:${YOUR_OKF_GITHUB_REPO}.git"
 
-GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin main
+GIT_SSH_COMMAND="ssh -i ~/.ssh/feedbackloop_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin main
 git checkout -b new_version
-GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin new_version
+GIT_SSH_COMMAND="ssh -i ~/.ssh/feedbackloop_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin new_version
 cd ..
 ```
 
@@ -291,7 +291,7 @@ gcloud secrets create github-deploy-key \
   --project="$YOUR_GCP_PROJECT_ID"
 
 gcloud secrets versions add github-deploy-key \
-  --data-file ~/.ssh/experthub_deploy_key \
+  --data-file ~/.ssh/feedbackloop_deploy_key \
   --project="$YOUR_GCP_PROJECT_ID"
 ```
 
@@ -303,7 +303,7 @@ Clone this repository and run **`./deploy.sh`** (no Terraform required) or **`./
 
 ```bash
 git clone <YOUR_REPO_URL>
-cd experthub
+cd FeedbackLoop
 
 # Option A: Pure shell deployment (no Terraform required; uses only gcloud, bq, python3)
 ./deploy.sh \
@@ -354,7 +354,7 @@ On a clean project, `./deploy_terraform.sh` automatically:
 | `--region REGION` | `us-central1` | GCP region for Cloud Run, Artifact Registry, and Vertex AI. |
 | `--bq-location LOCATION` | `US` | BigQuery dataset and Gemini connection location. |
 | `--artifact-repo REPO` | `cloud-run-source-deploy` | Artifact Registry Docker repository ID. |
-| `--service-name NAME` | `experthub-frontend` | Cloud Run frontend service name. |
+| `--service-name NAME` | `feedbackloop-frontend` | Cloud Run frontend service name. |
 | `-y`, `--auto-approve` | `false` | Apply Terraform changes without interactive confirmation. |
 | `--build-image` | auto-enabled if missing | Force a Cloud Build rebuild of the frontend container image. |
 | `--deploy-agents` | `true` | Deploy/update the three Vertex AI Agent Engine agents. |
@@ -367,12 +367,12 @@ On a clean project, `./deploy_terraform.sh` automatically:
 Running `./deploy_terraform.sh` (or `terraform apply` inside `terraform/`) provisions and wires together:
 
 1. **Google Cloud APIs:** Enables `aiplatform`, `run`, `secretmanager`, `bigquery`, `bigqueryconnection`, `bigquerystorage`, `cloudbuild`, `artifactregistry`, `cloudresourcemanager`, `compute`, `iam`, `serviceusage`, `storage`, `logging`, `monitoring`, `cloudtrace`, `telemetry`, and conditionally `iap` when `enable_iap = true`.
-2. **IAM Roles:** Grants required roles to both the Cloud Run application service account (`<project-number>-compute@developer.gserviceaccount.com` by default, or a dedicated `experthub-app-sa`) and the Vertex AI Reasoning Engine service agent (`service-<project-number>@gcp-sa-aiplatform-re.iam.gserviceaccount.com`, including `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/bigquery.connectionUser`, `roles/secretmanager.secretAccessor`, and `roles/aiplatform.user`).
+2. **IAM Roles:** Grants required roles to both the Cloud Run application service account (`<project-number>-compute@developer.gserviceaccount.com` by default, or a dedicated `feedbackloop-app-sa`) and the Vertex AI Reasoning Engine service agent (`service-<project-number>@gcp-sa-aiplatform-re.iam.gserviceaccount.com`, including `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/bigquery.connectionUser`, `roles/secretmanager.secretAccessor`, and `roles/aiplatform.user`).
 3. **BigQuery Datasets, Table & Vertex AI Connection:** Creates datasets `agent_telemetry` and `demo`, table `demo.customer_ratings`, and Cloud Resource connection `us.gemini` (with `roles/aiplatform.user` granted to its connection service account and `roles/bigquery.connectionUser` granted to the Reasoning Engine service agent so the Auditor Agent can execute BigQuery `AI.*` SQL functions).
 4. **Secret Manager IAM:** Reads your pre-created Secret Manager deploy-key secret (`github-deploy-key` by default, configurable via `github_deploy_key_secret_name`) and binds `roles/secretmanager.secretAccessor` permissions.
 5. **Artifact Registry & Cloud Build:** Creates the Docker repository (`cloud-run-source-deploy` by default) and builds/pushes the frontend container image via Cloud Build (`BUILD_REVISION_HASH` triggers a fresh Cloud Run revision on rebuilds).
 6. **Vertex AI Agent Engine (3 Agents):** Deploys `customer_service_agent`, `customer_agent`, and `auditor_agent` with OpenTelemetry cloud export enabled (`--otel_to_cloud`), `okf_github_repo` and `github_deploy_key_secret_name` wired in, and `git` + `openssh-client` installed into the `customer_service_agent` and `auditor_agent` runtime containers for GitHub SSH deploy-key sync.
-7. **Cloud Run Frontend:** Deploys `experthub-frontend` with always-allocated CPU (`cpu_idle = false`), Vertex AI environment variables, Agent Engine IDs, and optional Identity-Aware Proxy protection (`enable_iap = true`, `iap_members = [...]`).
+7. **Cloud Run Frontend:** Deploys `feedbackloop-frontend` with always-allocated CPU (`cpu_idle = false`), Vertex AI environment variables, Agent Engine IDs, and optional Identity-Aware Proxy protection (`enable_iap = true`, `iap_members = [...]`).
 
 ### Native Terraform Workflow
 
@@ -400,7 +400,7 @@ Key Terraform outputs include `frontend_url`, `bigquery_datasets`, `customer_rat
 * **Secret Manager Deploy Key:** Credentials are never hardcoded or written to `terraform.tfvars` or Terraform state. Pre-create the secret in Secret Manager before running Terraform (see Step 4 above). To rotate the key later, add a new version:
   ```bash
   gcloud secrets versions add github-deploy-key \
-    --data-file=~/.ssh/experthub_deploy_key \
+    --data-file=~/.ssh/feedbackloop_deploy_key \
     --project="$YOUR_GCP_PROJECT_ID"
   ```
   *(All Gemini model calls use Vertex AI IAM / ADC via `GOOGLE_GENAI_USE_VERTEXAI=true` and BigQuery `AI.*` functions via the `us.gemini` connection — no Gemini API key is needed.)*

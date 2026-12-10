@@ -46,8 +46,8 @@ resource "google_project_service" "apis" {
 resource "google_service_account" "app_sa" {
   count        = var.use_existing_service_account ? 0 : 1
   account_id   = var.service_account_id
-  display_name = "Experthub Application Service Account"
-  description  = "Dedicated service account for Experthub Cloud Run and Vertex AI agents"
+  display_name = "FeedbackLoop Application Service Account"
+  description  = "Dedicated service account for FeedbackLoop Cloud Run and Vertex AI agents"
   project      = var.project_id
 
   depends_on = [google_project_service.apis]
@@ -185,7 +185,7 @@ resource "google_bigquery_dataset" "agent_telemetry" {
   delete_contents_on_destroy = false
 
   labels = {
-    app       = "experthub"
+    app       = "feedbackloop"
     component = "telemetry"
   }
 
@@ -202,7 +202,7 @@ resource "google_bigquery_dataset" "demo" {
   delete_contents_on_destroy = false
 
   labels = {
-    app       = "experthub"
+    app       = "feedbackloop"
     component = "ratings"
   }
 
@@ -242,7 +242,7 @@ resource "google_bigquery_table" "customer_ratings" {
   ])
 
   labels = {
-    app = "experthub"
+    app = "feedbackloop"
   }
 }
 
@@ -277,11 +277,11 @@ resource "google_artifact_registry_repository" "frontend_repo" {
   repository_id = var.artifact_repo
   location      = var.region
   project       = var.project_id
-  description   = "Docker repository for Experthub Cloud Run frontend"
+  description   = "Docker repository for FeedbackLoop Cloud Run frontend"
   format        = "DOCKER"
 
   labels = {
-    app = "experthub"
+    app = "feedbackloop"
   }
 
   depends_on = [google_project_service.apis]
@@ -549,7 +549,7 @@ resource "google_cloud_run_v2_service" "frontend" {
   }
 
   labels = {
-    app       = "experthub"
+    app       = "feedbackloop"
     component = "frontend"
   }
 

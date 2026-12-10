@@ -23,14 +23,14 @@ def _ensure_venv() -> None:
     except ImportError:
         pass
 
-    if os.environ.get("_EXPERTHUB_VENV_REEXEC") == "1":
+    if os.environ.get("_FEEDBACKLOOP_VENV_REEXEC") == "1":
         return
 
     repo_root = Path(__file__).resolve().parent.parent
     venv_python = repo_root / ".venv" / "bin" / "python3"
     if venv_python.is_file() and os.access(venv_python, os.X_OK):
         env = os.environ.copy()
-        env["_EXPERTHUB_VENV_REEXEC"] = "1"
+        env["_FEEDBACKLOOP_VENV_REEXEC"] = "1"
         os.execve(str(venv_python), [str(venv_python), *sys.argv], env)
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # deploy_terraform.sh
-# Automates execution of the Terraform script deploying the Experthub demo.
+# Automates execution of the Terraform script deploying the FeedbackLoop demo.
 # Supports both brand-new empty GCP projects and re-runs on existing projects.
 # ==============================================================================
 set -euo pipefail
@@ -36,7 +36,7 @@ Options:
       --region REGION                   GCP region for Cloud Run, Artifact Registry, and Vertex AI (default: us-central1)
       --bq-location LOCATION            BigQuery dataset & connection location (default: US)
       --artifact-repo REPO              Artifact Registry Docker repository ID (default: cloud-run-source-deploy)
-      --service-name NAME               Cloud Run frontend service name (default: experthub-frontend)
+      --service-name NAME               Cloud Run frontend service name (default: feedbackloop-frontend)
       --github-deploy-key-secret NAME   Pre-existing Secret Manager secret name for GitHub SSH deploy key
                                         (defaults to GITHUB_DEPLOY_KEY_SECRET_NAME env var or 'github-deploy-key')
   -y, --auto-approve                    Automatically approve and apply Terraform changes
@@ -241,7 +241,7 @@ ARTIFACT_REPO="${ARTIFACT_REPO:-${TF_VAR_artifact_repo:-$(read_tfvar "artifact_r
 ARTIFACT_REPO="${ARTIFACT_REPO:-cloud-run-source-deploy}"
 
 SERVICE_NAME="${SERVICE_NAME:-${TF_VAR_service_name:-$(read_tfvar "service_name")}}"
-SERVICE_NAME="${SERVICE_NAME:-experthub-frontend}"
+SERVICE_NAME="${SERVICE_NAME:-feedbackloop-frontend}"
 
 OKF_GITHUB_REPO_RESOLVED="${OKF_REPO_ARG:-${OKF_GITHUB_REPO:-${TF_VAR_okf_github_repo:-$(read_tfvar "okf_github_repo")}}}"
 if [[ -z "${OKF_GITHUB_REPO_RESOLVED}" ]]; then

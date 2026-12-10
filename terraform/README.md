@@ -1,4 +1,4 @@
-# Experthub Demo - Terraform Infrastructure as Code
+# FeedbackLoop Demo - Terraform Infrastructure as Code
 
 This directory contains the complete **Terraform (HCL)** configuration to deploy the entire **ApexHome & Electro Self-Improving Agent System** demonstration into a brand-new or existing Google Cloud project.
 
@@ -16,7 +16,7 @@ flowchart TD
         end
 
         subgraph IAM["Security & Identities"]
-            SA["Application Service Account<br/>(Compute Engine SA / experthub-app-sa)"]
+            SA["Application Service Account<br/>(Compute Engine SA / feedbackloop-app-sa)"]
             RESA["Reasoning Engine Service Agent<br/>(gcp-sa-aiplatform-re)"]
             SARoles["App SA Roles: aiplatform.user, secretAccessor,<br/>run.invoker, cloudbuild.builds.builder, logWriter"]
             RESARoles["Reasoning Engine Roles: aiplatform.user, bigquery.dataEditor,<br/>bigquery.jobUser, bigquery.connectionUser, secretAccessor, cloudtrace.agent, logWriter"]
@@ -35,7 +35,7 @@ flowchart TD
         end
 
         subgraph Compute["Serverless Compute"]
-            CloudRun["Cloud Run Service: experthub-frontend<br/>(Flask App + SSE + Dashboard, cpu_idle=false)"]
+            CloudRun["Cloud Run Service: feedbackloop-frontend<br/>(Flask App + SSE + Dashboard, cpu_idle=false)"]
         end
 
         subgraph AgentEngine["Vertex AI Agent Engine"]
@@ -177,9 +177,9 @@ Variables can be customized in `terraform.tfvars`, via `TF_VAR_<name>` environme
 | `github_deploy_key_secret_name` | `string` | `"github-deploy-key"` | Name of the pre-created Secret Manager secret storing the GitHub SSH deploy key. |
 | `use_existing_service_account` | `bool` | `true` | Use Compute Engine default SA instead of creating a new SA. |
 | `existing_service_account_email` | `string` | `""` *(auto-resolves `<number>-compute@...`)* | Email of existing service account. |
-| `service_account_id` | `string` | `"experthub-app-sa"` | Service account ID to create when `use_existing_service_account = false`. |
+| `service_account_id` | `string` | `"feedbackloop-app-sa"` | Service account ID to create when `use_existing_service_account = false`. |
 | `artifact_repo` | `string` | `"cloud-run-source-deploy"` | Artifact Registry Docker repository ID. |
-| `service_name` | `string` | `"experthub-frontend"` | Name of the Cloud Run frontend service. |
+| `service_name` | `string` | `"feedbackloop-frontend"` | Name of the Cloud Run frontend service. |
 | `frontend_image` | `string` | `""` | Optional explicit container image URI. |
 | `build_frontend_image` | `bool` | `false` | Build frontend container with Cloud Build during apply. |
 | `deploy_vertex_agents` | `bool` | `true` | Trigger agent deployment scripts during apply. |
@@ -224,8 +224,8 @@ bigquery_datasets = {
 }
 bq_gemini_connection_id = "projects/<PROJECT_ID>/locations/US/connections/gemini"
 customer_ratings_table = "demo.customer_ratings"
-frontend_service_name = "experthub-frontend"
-frontend_url = "https://experthub-frontend-<hash>-uc.a.run.app"
+frontend_service_name = "feedbackloop-frontend"
+frontend_url = "https://feedbackloop-frontend-<hash>-uc.a.run.app"
 okf_github_repo = "<OWNER/REPO>"
 project_id = "<YOUR_PROJECT_ID>"
 region = "us-central1"

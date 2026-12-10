@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # deploy.sh
-# Pure shell deployment script for the ApexHome & Electro (ExpertHub) demo.
+# Pure shell deployment script for the ApexHome & Electro (FeedbackLoop) demo.
 # Zero-Terraform equivalent of deploy_terraform.sh + terraform/main.tf.
 # Supports both brand-new empty GCP projects and idempotent re-runs.
 # ==============================================================================
@@ -28,7 +28,7 @@ GITHUB_DEPLOY_KEY_SECRET_ARG=""
 # Service Account parameters (parity with terraform/variables.tf)
 CREATE_SA=false
 EXISTING_SA_EMAIL=""
-SERVICE_ACCOUNT_ID="experthub-app-sa"
+SERVICE_ACCOUNT_ID="feedbackloop-app-sa"
 
 # Cloud Run access parameters (parity with terraform/variables.tf)
 INVOKER_IAM_DISABLED=true
@@ -40,7 +40,7 @@ print_usage() {
     cat <<'EOF'
 Usage: ./deploy.sh --okf-repo <owner/repo|url> [OPTIONS]
 
-Pure shell deployment script for ExpertHub (no Terraform required).
+Pure shell deployment script for FeedbackLoop (no Terraform required).
 Requires only: gcloud, bq, python3.
 
 Required:
@@ -52,7 +52,7 @@ Options:
       --region REGION                   GCP region for Cloud Run, Artifact Registry, and Vertex AI (default: us-central1)
       --bq-location LOCATION            BigQuery dataset & connection location (default: US)
       --artifact-repo REPO              Artifact Registry Docker repository ID (default: cloud-run-source-deploy)
-      --service-name NAME               Cloud Run frontend service name (default: experthub-frontend)
+      --service-name NAME               Cloud Run frontend service name (default: feedbackloop-frontend)
       --frontend-image URI              Pre-built container image URI for Cloud Run (skips Cloud Build when set)
       --github-deploy-key-secret NAME   Pre-existing Secret Manager secret name for GitHub SSH deploy key
                                         (defaults to GITHUB_DEPLOY_KEY_SECRET_NAME env var or 'github-deploy-key')
@@ -60,7 +60,7 @@ Options:
 Service Account Options:
       --service-account EMAIL           Existing service account email for Cloud Run (defaults to Compute Engine default SA)
       --create-service-account          Create and use a dedicated service account instead of the default Compute Engine SA
-      --service-account-id ID           Service account ID when --create-service-account is set (default: experthub-app-sa)
+      --service-account-id ID           Service account ID when --create-service-account is set (default: feedbackloop-app-sa)
 
 Cloud Run Access Options:
       --allow-public-allusers           Bind roles/run.invoker to allUsers (default: false)
@@ -319,7 +319,7 @@ fi
 REGION="${REGION:-${GCP_REGION:-us-central1}}"
 BQ_LOCATION="${BQ_LOCATION:-${BQ_LOCATION_ENV:-US}}"
 ARTIFACT_REPO="${ARTIFACT_REPO:-cloud-run-source-deploy}"
-SERVICE_NAME="${SERVICE_NAME:-experthub-frontend}"
+SERVICE_NAME="${SERVICE_NAME:-feedbackloop-frontend}"
 
 OKF_GITHUB_REPO_RESOLVED="${OKF_REPO_ARG:-${OKF_GITHUB_REPO:-}}"
 if [[ -z "${OKF_GITHUB_REPO_RESOLVED}" ]]; then
@@ -670,7 +670,7 @@ AGENT_PYTHON=""
 prepare_agent_python() {
     local reqs_hash
     reqs_hash="$(compute_agent_reqs_hash)"
-    local stamp_file="${SCRIPT_DIR}/.venv/.experthub_reqs_sha"
+    local stamp_file="${SCRIPT_DIR}/.venv/.feedbackloop_reqs_sha"
     local import_check="import vertexai, google.adk.cli.cli_tools_click, google.cloud.bigquery, google.cloud.secretmanager, google.genai"
 
     # 1. Reuse existing .venv if healthy, all required packages import, and requirements.txt hashes match
@@ -756,8 +756,8 @@ if [[ "${CREATE_SA}" == "true" ]]; then
         echo "    Creating dedicated service account '${SERVICE_ACCOUNT_ID}'..."
         run_create_idempotent "Service account '${APP_SA_EMAIL}'" \
             gcloud iam service-accounts create "${SERVICE_ACCOUNT_ID}" \
-                --display-name="Experthub Application Service Account" \
-                --description="Dedicated service account for Experthub Cloud Run and Vertex AI agents" \
+                --display-name="FeedbackLoop Application Service Account" \
+                --description="Dedicated service account for FeedbackLoop Cloud Run and Vertex AI agents" \
                 --project="${ACTIVE_PROJECT}" \
                 --quiet
     else
@@ -816,7 +816,7 @@ if ! bq --project_id="${ACTIVE_PROJECT}" show --dataset "${ACTIVE_PROJECT}:agent
         bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
             --dataset \
             --description="Telemetry dataset populated by ADK 2.0 Agent Analytics Plugin" \
-            --label="app:experthub" \
+            --label="app:feedbackloop" \
             --label="component:telemetry" \
             "${ACTIVE_PROJECT}:agent_telemetry"
 else
@@ -829,7 +829,7 @@ if ! bq --project_id="${ACTIVE_PROJECT}" show --dataset "${ACTIVE_PROJECT}:demo"
         bq --project_id="${ACTIVE_PROJECT}" --location="${BQ_LOCATION}" mk \
             --dataset \
             --description="Customer ratings and feedback dataset for ApexHome & Electro demo" \
-            --label="app:experthub" \
+            --label="app:feedbackloop" \
             --label="component:ratings" \
             "${ACTIVE_PROJECT}:demo"
 else
@@ -842,7 +842,7 @@ if ! bq --project_id="${ACTIVE_PROJECT}" show "${ACTIVE_PROJECT}:demo.customer_r
         bq --project_id="${ACTIVE_PROJECT}" mk \
             --table \
             --description="Customer post-conversation evaluation ratings (1-5) and feedback" \
-            --label="app:experthub" \
+            --label="app:feedbackloop" \
             "${ACTIVE_PROJECT}:demo.customer_ratings" \
             "customer_id:INTEGER,customer_name:STRING,rating:INTEGER,description:STRING,timestamp:DATETIME"
 else
@@ -885,8 +885,8 @@ if ! gcloud artifacts repositories describe "${ARTIFACT_REPO}" --location="${REG
             --repository-format=docker \
             --location="${REGION}" \
             --project="${ACTIVE_PROJECT}" \
-            --description="Docker repository for Experthub Cloud Run frontend" \
-            --labels="app=experthub" \
+            --description="Docker repository for FeedbackLoop Cloud Run frontend" \
+            --labels="app=feedbackloop" \
             --quiet
 else
     echo "    Artifact Registry repository '${ARTIFACT_REPO}' already exists."
@@ -1021,7 +1021,7 @@ RUN_DEPLOY_ARGS=(
     --max-instances=100
     --ingress=all
     --startup-probe="periodSeconds=240,timeoutSeconds=240,failureThreshold=1,tcpSocket.port=8080"
-    --labels="app=experthub,component=frontend"
+    --labels="app=feedbackloop,component=frontend"
     --set-env-vars="${ENV_VARS_SPEC}"
     --quiet
 )

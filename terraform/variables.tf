@@ -46,7 +46,7 @@ variable "existing_service_account_email" {
 variable "service_account_id" {
   type        = string
   description = "Service account ID to create if use_existing_service_account is false."
-  default     = "experthub-app-sa"
+  default     = "feedbackloop-app-sa"
 }
 
 variable "artifact_repo" {
@@ -58,7 +58,7 @@ variable "artifact_repo" {
 variable "service_name" {
   type        = string
   description = "Name of the Google Cloud Run frontend service."
-  default     = "experthub-frontend"
+  default     = "feedbackloop-frontend"
 }
 
 variable "frontend_image" {

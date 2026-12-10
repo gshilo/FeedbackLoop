@@ -1718,10 +1718,10 @@ def _build_git_ssh_env(key_path: str) -> Dict[str, str]:
         "-o LogLevel=ERROR"
     )
     env["SSH_AUTH_SOCK"] = ""
-    env["GIT_AUTHOR_NAME"] = "ExpertHub Auditor Agent"
-    env["GIT_AUTHOR_EMAIL"] = "auditor@experthub.local"
-    env["GIT_COMMITTER_NAME"] = "ExpertHub Auditor Agent"
-    env["GIT_COMMITTER_EMAIL"] = "auditor@experthub.local"
+    env["GIT_AUTHOR_NAME"] = "FeedbackLoop Auditor Agent"
+    env["GIT_AUTHOR_EMAIL"] = "auditor@feedbackloop.local"
+    env["GIT_COMMITTER_NAME"] = "FeedbackLoop Auditor Agent"
+    env["GIT_COMMITTER_EMAIL"] = "auditor@feedbackloop.local"
     return env
 
 
@@ -1821,8 +1821,8 @@ def sync_okf_via_git_ssh(
             subprocess.run(["git", "remote", "add", "origin", effective_repo_url], cwd=repo_dir, check=True, capture_output=True, text=True, env=env)
 
         # Configure git author/committer identity inside the repo
-        subprocess.run(["git", "config", "user.name", "ExpertHub Auditor Agent"], cwd=repo_dir, check=True, capture_output=True, text=True, env=env)
-        subprocess.run(["git", "config", "user.email", "auditor@experthub.local"], cwd=repo_dir, check=True, capture_output=True, text=True, env=env)
+        subprocess.run(["git", "config", "user.name", "FeedbackLoop Auditor Agent"], cwd=repo_dir, check=True, capture_output=True, text=True, env=env)
+        subprocess.run(["git", "config", "user.email", "auditor@feedbackloop.local"], cwd=repo_dir, check=True, capture_output=True, text=True, env=env)
 
         # Fetch all remote refs
         subprocess.run(["git", "fetch", "origin"], cwd=repo_dir, capture_output=True, text=True, env=env, timeout=30)

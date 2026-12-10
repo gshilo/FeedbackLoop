@@ -1,16 +1,16 @@
-# ExpertHub Agent Ecosystem Specification (`AGENT.md`)
+# FeedbackLoop Agent Ecosystem Specification (`AGENT.md`)
 
-Welcome to the **ApexHome & Electro Self-Improving Agent System** specification. This document outlines the architecture, personas, behavioral protocols, dynamic context integration, and security/credential management across all autonomous agents in the ExpertHub platform.
+Welcome to the **ApexHome & Electro Self-Improving Agent System** specification. This document outlines the architecture, personas, behavioral protocols, dynamic context integration, and security/credential management across all autonomous agents in the FeedbackLoop platform.
 
 ---
 
 ## 1. System Architecture Overview
 
-ExpertHub is a closed-loop, self-improving multi-agent system built on the **Google Agent Development Kit (ADK 2.0)**, powered by **Gemini 3.8 Flash**, integrated with **Vertex AI Agent Engine**, **BigQuery Agent Analytics**, and **Google Cloud Secret Manager**.
+FeedbackLoop is a closed-loop, self-improving multi-agent system built on the **Google Agent Development Kit (ADK 2.0)**, powered by **Gemini 3.8 Flash**, integrated with **Vertex AI Agent Engine**, **BigQuery Agent Analytics**, and **Google Cloud Secret Manager**.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                        ExpertHub Multi-Agent System                    │
+│                       FeedbackLoop Multi-Agent System                  │
 └───────────────────────────────────┬────────────────────────────────────┘
                                     │
          ┌──────────────────────────┼──────────────────────────┐
@@ -106,7 +106,7 @@ After deploying with `./deploy_terraform.sh` (or `terraform apply`), Terraform o
 | **Customer Service Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
 | **Customer Simulator Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
 | **Auditor Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
-| **Frontend Web Application** | Google Cloud Run | Service: `experthub-frontend` (`<YOUR_CLOUD_RUN_URL>`) | `frontend_url` |
+| **Frontend Web Application** | Google Cloud Run | Service: `feedbackloop-frontend` (`<YOUR_CLOUD_RUN_URL>`) | `frontend_url` |
 
 ### Component Redeployment Commands:
 ```bash
@@ -134,7 +134,7 @@ python auditor_agent/deploy.py \
     --otel_to_cloud
 
 # Redeploy Frontend Web Application to Google Cloud Run (or run ./deploy_terraform.sh --build-image)
-gcloud run deploy experthub-frontend \
+gcloud run deploy feedbackloop-frontend \
     --source . \
     --region us-central1 \
     --project <YOUR_GCP_PROJECT_ID> \
