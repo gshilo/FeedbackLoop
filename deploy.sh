@@ -509,6 +509,7 @@ bind_reasoning_engine_iam() {
         "roles/aiplatform.user"
         "roles/bigquery.dataEditor"
         "roles/bigquery.jobUser"
+        "roles/bigquery.connectionUser"
         "roles/secretmanager.secretAccessor"
         "roles/storage.objectAdmin"
         "roles/serviceusage.serviceUsageConsumer"

@@ -19,7 +19,7 @@ flowchart TD
             SA["Application Service Account<br/>(Compute Engine SA / experthub-app-sa)"]
             RESA["Reasoning Engine Service Agent<br/>(gcp-sa-aiplatform-re)"]
             SARoles["App SA Roles: aiplatform.user, secretAccessor,<br/>run.invoker, cloudbuild.builds.builder, logWriter"]
-            RESARoles["Reasoning Engine Roles: aiplatform.user, bigquery.dataEditor,<br/>bigquery.jobUser, secretAccessor, cloudtrace.agent, logWriter"]
+            RESARoles["Reasoning Engine Roles: aiplatform.user, bigquery.dataEditor,<br/>bigquery.jobUser, bigquery.connectionUser, secretAccessor, cloudtrace.agent, logWriter"]
         end
 
         subgraph Storage_Config["Storage & Secrets"]
@@ -74,7 +74,7 @@ flowchart TD
    - Identity-Aware Proxy (`iap.googleapis.com`, enabled conditionally when `enable_iap = true`)
 2. **Service Account & IAM (`google_project_iam_member`):**
    - Application SA (`local.sa_roles`): `roles/secretmanager.secretAccessor`, `roles/aiplatform.user`, `roles/serviceusage.serviceUsageConsumer`, `roles/run.invoker`, `roles/storage.admin`, `roles/artifactregistry.writer`, `roles/logging.logWriter`, `roles/cloudbuild.builds.builder` (no direct BigQuery roles — frontend delegates all BigQuery access to Vertex AI Agent Engine).
-   - Reasoning Engine Service Agent (`local.reasoning_engine_roles`): `roles/aiplatform.user`, `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/secretmanager.secretAccessor`, `roles/storage.objectAdmin`, `roles/serviceusage.serviceUsageConsumer`, `roles/cloudtrace.agent`, `roles/logging.logWriter`.
+   - Reasoning Engine Service Agent (`local.reasoning_engine_roles`): `roles/aiplatform.user`, `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/bigquery.connectionUser`, `roles/secretmanager.secretAccessor`, `roles/storage.objectAdmin`, `roles/serviceusage.serviceUsageConsumer`, `roles/cloudtrace.agent`, `roles/logging.logWriter`.
    - BigQuery `us.gemini` Connection SA: `roles/aiplatform.user`.
 3. **Secret Manager (`data.google_secret_manager_secret`, `google_secret_manager_secret_iam_member`):**
    - Looks up the **pre-existing** `github-deploy-key` secret (customizable via `github_deploy_key_secret_name`) storing the GitHub SSH deploy key for Open Knowledge Format (OKF) dynamic context sync. Terraform does **not** create the secret or upload secret versions.

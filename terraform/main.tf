@@ -92,6 +92,7 @@ locals {
     "roles/aiplatform.user",
     "roles/bigquery.dataEditor",
     "roles/bigquery.jobUser",
+    "roles/bigquery.connectionUser",
     "roles/secretmanager.secretAccessor",
     "roles/storage.objectAdmin", # Required for `adk deploy agent_engine` staging artifacts (not an OKF bucket)
     "roles/serviceusage.serviceUsageConsumer",
