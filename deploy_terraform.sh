@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # deploy_terraform.sh
-# Automates execution of the Terraform script deploying the Experthub demo.
+# Automates execution of the Terraform script deploying the FeedbackLoop demo.
 # Supports both brand-new empty GCP projects and re-runs on existing projects.
 # ==============================================================================
 set -euo pipefail
@@ -36,7 +36,7 @@ Options:
       --region REGION                   GCP region for Cloud Run, Artifact Registry, and Vertex AI (default: us-central1)
       --bq-location LOCATION            BigQuery dataset & connection location (default: US)
       --artifact-repo REPO              Artifact Registry Docker repository ID (default: cloud-run-source-deploy)
-      --service-name NAME               Cloud Run frontend service name (default: experthub-frontend)
+      --service-name NAME               Cloud Run frontend service name (default: feedbackloop-frontend)
       --github-deploy-key-secret NAME   Pre-existing Secret Manager secret name for GitHub SSH deploy key
                                         (defaults to GITHUB_DEPLOY_KEY_SECRET_NAME env var or 'github-deploy-key')
   -y, --auto-approve                    Automatically approve and apply Terraform changes
@@ -241,7 +241,7 @@ ARTIFACT_REPO="${ARTIFACT_REPO:-${TF_VAR_artifact_repo:-$(read_tfvar "artifact_r
 ARTIFACT_REPO="${ARTIFACT_REPO:-cloud-run-source-deploy}"
 
 SERVICE_NAME="${SERVICE_NAME:-${TF_VAR_service_name:-$(read_tfvar "service_name")}}"
-SERVICE_NAME="${SERVICE_NAME:-experthub-frontend}"
+SERVICE_NAME="${SERVICE_NAME:-feedbackloop-frontend}"
 
 OKF_GITHUB_REPO_RESOLVED="${OKF_REPO_ARG:-${OKF_GITHUB_REPO:-${TF_VAR_okf_github_repo:-$(read_tfvar "okf_github_repo")}}}"
 if [[ -z "${OKF_GITHUB_REPO_RESOLVED}" ]]; then
@@ -299,7 +299,8 @@ fi
 echo "[OK] Secret Manager secret '${GITHUB_DEPLOY_KEY_SECRET_NAME_RESOLVED}' verified (enabled version present)"
 
 export GOOGLE_CLOUD_PROJECT="${ACTIVE_PROJECT}"
-gcloud config set project "${ACTIVE_PROJECT}" --quiet >/dev/null 2>&1 || true
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+gcloud config set project "${ACTIVE_PROJECT}" --quiet </dev/null >/dev/null 2>&1 || true
 
 # Generate terraform.tfvars on a fresh clone (never clobber user-customized terraform.tfvars or write secrets)
 if [[ ! -f "${TFVARS_FILE}" ]]; then
@@ -427,17 +428,27 @@ AUD_AGENT_ID=""
 resolve_agent_ids() {
     local parsed
     parsed="$(python3 - "${ACTIVE_PROJECT}" "${REGION}" <<'PYEOF'
-import json, subprocess, sys, urllib.request
+import json, subprocess, sys, urllib.parse, urllib.request
 proj = sys.argv[1]
 region = sys.argv[2]
 try:
     tok = subprocess.check_output(["gcloud", "auth", "print-access-token"], stderr=subprocess.DEVNULL, text=True).strip()
-    url = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{proj}/locations/{region}/reasoningEngines"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        d = json.loads(resp.read().decode("utf-8"))
-    engines = d.get("reasoningEngines", [])
-    has_re = "true" if "reasoningEngines" in d else "false"
+    base_url = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{proj}/locations/{region}/reasoningEngines"
+    engines = []
+    page_token = ""
+    saw_field = False
+    while True:
+        url = f"{base_url}?{urllib.parse.urlencode({'pageToken': page_token})}" if page_token else base_url
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        if "reasoningEngines" in d:
+            saw_field = True
+            engines.extend(d.get("reasoningEngines", []))
+        page_token = d.get("nextPageToken", "")
+        if not page_token:
+            break
+    has_re = "true" if saw_field and len(engines) > 0 else "false"
     by_name = {r.get("displayName"): r.get("name", "").split("/")[-1] for r in engines if r.get("displayName")}
     print(f"{has_re}|{by_name.get('customer_service_agent','')}|{by_name.get('customer_agent','')}|{by_name.get('auditor_agent','')}")
 except Exception:
