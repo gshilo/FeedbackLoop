@@ -5,9 +5,11 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from typing import Dict, Optional
@@ -101,20 +103,40 @@ def inject_git_ssh_into_dockerfile(dockerfile_content: str) -> str:
     return dockerfile_content
 
 
-def _resolve_adk_python(agent_dir: str) -> Optional[str]:
+def _resolve_adk_python(agent_dir: str, adk_bin: str = "adk") -> Optional[str]:
     """Resolves a Python interpreter with google.adk installed for Dockerfile-patched deployment."""
     venv_py = os.path.abspath(os.path.join(agent_dir, "..", ".venv", "bin", "python3"))
     candidates = [venv_py, sys.executable]
+    resolved_adk = adk_bin if os.path.isfile(adk_bin) else shutil.which(adk_bin)
+    if resolved_adk:
+        adk_dir = os.path.dirname(os.path.abspath(resolved_adk))
+        candidates.extend([os.path.join(adk_dir, "python3"), os.path.join(adk_dir, "python")])
+        try:
+            with open(resolved_adk, "r", encoding="utf-8", errors="ignore") as f:
+                first_line = f.readline().strip()
+            if first_line.startswith("#!"):
+                shebang_parts = first_line[2:].strip().split()
+                if shebang_parts:
+                    candidates.append(shebang_parts[-1])
+        except OSError:
+            pass
+    seen = set()
     for candidate in candidates:
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        if not candidate:
+            continue
+        resolved = candidate if os.path.isfile(candidate) else shutil.which(candidate)
+        if not resolved or resolved in seen:
+            continue
+        seen.add(resolved)
+        if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
             check = subprocess.run(
-                [candidate, "-c", "import google.adk.cli.cli_tools_click"],
+                [resolved, "-c", "import google.adk.cli.cli_tools_click"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             if check.returncode == 0:
-                return candidate
+                return resolved
     return None
 
 
@@ -395,24 +417,35 @@ def main():
             print("[DRY-RUN] Staging validated. Skipping actual remote API call.")
             return 0
 
-        adk_python = _resolve_adk_python(agent_dir)
+        adk_python = _resolve_adk_python(agent_dir, adk_bin)
         exec_cmd = (
             [adk_python, "-c", _ADK_DEPLOY_BOOTSTRAP, *adk_subargs]
             if adk_python
             else display_cmd
         )
 
-        try:
-            result = subprocess.run(exec_cmd, input="n\n", text=True, check=True)
-            print("Customer Service Agent deployed successfully to Vertex AI Agent Engine.")
-            return result.returncode
-        except subprocess.CalledProcessError as e:
-            print(f"Deployment failed with exit code {e.returncode}.", file=sys.stderr)
-            print("Note: Ensure the active GCP account has 'roles/aiplatform.admin' and 'roles/storage.admin'.", file=sys.stderr)
-            return e.returncode
-        except FileNotFoundError:
-            print(f"Error: ADK CLI '{adk_bin}' not found.", file=sys.stderr)
-            return 1
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                result = subprocess.run(exec_cmd, input="n\n", text=True, check=True)
+                print("Customer Service Agent deployed successfully to Vertex AI Agent Engine.")
+                return result.returncode
+            except subprocess.CalledProcessError as e:
+                if attempt < max_attempts:
+                    print(
+                        f"[WARN] Deployment attempt {attempt}/{max_attempts} failed (exit code {e.returncode}). "
+                        "Waiting 20s for IAM propagation before retrying...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(20)
+                else:
+                    print(f"Deployment failed with exit code {e.returncode}.", file=sys.stderr)
+                    print("Note: Ensure the active GCP account has 'roles/aiplatform.admin' and 'roles/storage.admin'.", file=sys.stderr)
+                    return e.returncode
+            except FileNotFoundError:
+                print(f"Error: ADK CLI '{adk_bin}' not found.", file=sys.stderr)
+                return 1
+        return 1
 
 
 if __name__ == "__main__":

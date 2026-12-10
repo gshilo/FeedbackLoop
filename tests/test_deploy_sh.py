@@ -257,6 +257,80 @@ exit 0
         self.assertIn("Failed to create Service account 'custom-sa@demo-proj.iam.gserviceaccount.com'", res.stderr)
         self.assertIn("PERMISSION_DENIED", res.stderr)
 
+    def test_terraform_parity_apis_iam_roles_and_cloud_run_spec(self):
+        """Verifies deploy.sh provisions the exact same APIs, IAM roles, env vars, and probe as terraform/main.tf."""
+        import re
+
+        main_tf = (REPO_ROOT / "terraform" / "main.tf").read_text(encoding="utf-8")
+        deploy_sh = DEPLOY_SH.read_text(encoding="utf-8")
+
+        def _extract_hcl_list(block_name: str) -> set[str]:
+            m = re.search(rf"{block_name}\s*=\s*\[(.*?)\]", main_tf, flags=re.DOTALL)
+            self.assertIsNotNone(m, f"Could not find {block_name} in terraform/main.tf")
+            return set(re.findall(r'"([^"]+)"', m.group(1)))
+
+        for api in _extract_hcl_list("base_required_services"):
+            self.assertIn(f'"{api}"', deploy_sh, f"API {api} from terraform/main.tf missing in deploy.sh")
+        self.assertIn('"iap.googleapis.com"', deploy_sh)
+
+        for role in _extract_hcl_list("sa_roles"):
+            self.assertIn(f'"{role}"', deploy_sh, f"App SA role {role} missing in deploy.sh")
+
+        for role in _extract_hcl_list("reasoning_engine_roles"):
+            self.assertIn(f'"{role}"', deploy_sh, f"Reasoning Engine role {role} missing in deploy.sh")
+
+        tf_env_names = set(re.findall(r'env\s*\{\s*name\s*=\s*"([^"]+)"', main_tf))
+        self.assertEqual(len(tf_env_names), 11)
+        for env_name in tf_env_names:
+            self.assertIn(f'"{env_name}=', deploy_sh, f"Cloud Run env var {env_name} missing in deploy.sh")
+
+        self.assertIn("periodSeconds=240,timeoutSeconds=240,failureThreshold=1,tcpSocket.port=8080", deploy_sh)
+        non_comment_lines = "\n".join(
+            line for line in deploy_sh.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("gcloud beta", non_comment_lines, "deploy.sh must not require optional 'gcloud beta' component")
+
+    def test_source_hash_change_triggers_auto_cloud_build(self):
+        """When Cloud Run's deployed BUILD_REVISION_HASH differs from current sources, deploy.sh auto-builds the image."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            calls_log = Path(tmp_dir) / "gcloud_calls.log"
+            gcloud_body = f'''
+echo "$*" >> "{calls_log}"
+if [[ "$1" == "version" ]]; then echo "Google Cloud SDK 500.0.0"; exit 0; fi
+if [[ "$1" == "auth" ]]; then echo "fake-token"; exit 0; fi
+if [[ "$1" == "projects" && "$2" == "describe" ]]; then echo "123456789012"; exit 0; fi
+if [[ "$1" == "secrets" && "$2" == "versions" && "$3" == "list" ]]; then echo "projects/123/secrets/k/versions/1"; exit 0; fi
+if [[ "$1" == "artifacts" && "$2" == "docker" && "$3" == "images" && "$4" == "describe" ]]; then exit 0; fi
+if [[ "$1" == "run" && "$2" == "services" && "$3" == "describe" && "$*" == *"--format=json"* ]]; then
+    echo '{{"spec":{{"template":{{"spec":{{"containers":[{{"env":[{{"name":"BUILD_REVISION_HASH","value":"stale_old_hash_0000"}}]}}]}}}}}}}}'
+    exit 0
+fi
+if [[ "$1" == "run" && "$2" == "services" && "$3" == "describe" ]]; then echo "https://demo.run.app"; exit 0; fi
+exit 0
+'''
+            bq_body = '''
+if [[ "$*" == *"--format=prettyjson"* ]]; then
+    echo '{"cloudResource": {"serviceAccountId": "bqcx-123-abc@gcp-sa-bigquery-condel.iam.gserviceaccount.com"}}'
+fi
+exit 0
+'''
+            res = self._run_deploy_with_custom_stubs(
+                [
+                    "--project",
+                    "demo-proj",
+                    "--okf-repo",
+                    "org/okf-repo",
+                    "--skip-agents",
+                    "--auto-approve",
+                ],
+                gcloud_body,
+                bq_body,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
+            self.assertIn("Frontend/agent source files changed since deployed revision", res.stdout)
+            logged = calls_log.read_text(encoding="utf-8")
+            self.assertIn("builds submit", logged)
+
 
 if __name__ == "__main__":
     unittest.main()

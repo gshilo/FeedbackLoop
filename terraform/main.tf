@@ -107,7 +107,7 @@ resource "null_resource" "ensure_aiplatform_service_identities" {
   }
 
   provisioner "local-exec" {
-    command = "gcloud beta services identity create --service=aiplatform.googleapis.com --project=${var.project_id} --quiet >/dev/null 2>&1 || true"
+    command = "python3 -c 'import urllib.request, subprocess; tok=subprocess.check_output([\"gcloud\",\"auth\",\"print-access-token\"], text=True).strip(); req=urllib.request.Request(\"https://serviceusage.googleapis.com/v1beta1/projects/${var.project_id}/services/aiplatform.googleapis.com:generateServiceIdentity\", data=b\"{}\", method=\"POST\", headers={\"Authorization\": f\"Bearer {tok}\", \"Content-Type\": \"application/json\"}); urllib.request.urlopen(req, timeout=20).read()' >/dev/null 2>&1 || true"
   }
 
   depends_on = [google_project_service.apis]
@@ -586,7 +586,7 @@ resource "null_resource" "ensure_iap_service_identity" {
   }
 
   provisioner "local-exec" {
-    command = "gcloud beta services identity create --service=iap.googleapis.com --project=${var.project_id} --quiet >/dev/null 2>&1 || true"
+    command = "python3 -c 'import urllib.request, subprocess; tok=subprocess.check_output([\"gcloud\",\"auth\",\"print-access-token\"], text=True).strip(); req=urllib.request.Request(\"https://serviceusage.googleapis.com/v1beta1/projects/${var.project_id}/services/iap.googleapis.com:generateServiceIdentity\", data=b\"{}\", method=\"POST\", headers={\"Authorization\": f\"Bearer {tok}\", \"Content-Type\": \"application/json\"}); urllib.request.urlopen(req, timeout=20).read()' >/dev/null 2>&1 || true"
   }
 
   depends_on = [google_project_service.apis]
