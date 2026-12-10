@@ -420,6 +420,31 @@ class TestAuditorGitHubSync(unittest.TestCase):
                     rc = deploy_mod.main()
                 self.assertEqual(rc, 1)
 
+    def test_deploy_scripts_inject_git_ssh_and_iam_includes_bq_connection_user(self) -> None:
+        sample_adk_dockerfile = (
+            "FROM python:3.11-slim\n"
+            "WORKDIR /app\n\n"
+            "# Create a non-root user\n"
+            'RUN adduser --disabled-password --gecos "" myuser\n\n'
+            "# Switch to the non-root user\n"
+            "USER myuser\n"
+            'CMD ["adk", "api_server"]\n'
+        )
+        for mod_name in ("auditor_agent.deploy", "customer_service_agent.deploy"):
+            with self.subTest(module=mod_name):
+                deploy_mod = importlib.import_module(mod_name)
+                patched = deploy_mod.inject_git_ssh_into_dockerfile(sample_adk_dockerfile)
+                self.assertIn("git openssh-client", patched)
+                self.assertLess(patched.index("git openssh-client"), patched.index("USER myuser"))
+                # Idempotent on repeated calls
+                self.assertEqual(patched, deploy_mod.inject_git_ssh_into_dockerfile(patched))
+
+        for rel_path in ("terraform/main.tf", "deploy.sh"):
+            full_path = os.path.join(REPO_ROOT, rel_path)
+            with open(full_path, "r", encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("roles/bigquery.connectionUser", text, f"Missing connectionUser in {rel_path}")
+
 
 if __name__ == "__main__":
     unittest.main()

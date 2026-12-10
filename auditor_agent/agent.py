@@ -12,6 +12,7 @@ import logging
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -1705,12 +1706,14 @@ def merge_and_append_new_rules(
 
 def _build_git_ssh_env(key_path: str) -> Dict[str, str]:
     """Builds a subprocess environment configured to authenticate Git via the given SSH key."""
+    known_hosts_path = os.path.join(os.path.dirname(key_path), "known_hosts")
     env = os.environ.copy()
     env["GIT_SSH_COMMAND"] = (
-        f"ssh -i {key_path} "
+        f"ssh -i {shlex.quote(key_path)} "
         "-o IdentitiesOnly=yes "
         "-o BatchMode=yes "
         "-o StrictHostKeyChecking=accept-new "
+        f"-o UserKnownHostsFile={shlex.quote(known_hosts_path)} "
         "-o ConnectTimeout=10 "
         "-o LogLevel=ERROR"
     )

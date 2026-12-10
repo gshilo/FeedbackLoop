@@ -37,6 +37,86 @@ _ensure_venv()
 
 _GITHUB_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
+_SYSTEM_APT_INSTALL_SNIPPET = (
+    "# Install git and OpenSSH client for GitHub OKF SSH deploy-key sync\n"
+    "RUN apt-get update && apt-get install -y --no-install-recommends "
+    "git openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*\n"
+)
+
+_ADK_DEPLOY_BOOTSTRAP = """
+import re
+import sys
+
+_SNIPPET = (
+    "# Install git and OpenSSH client for GitHub OKF SSH deploy-key sync\\n"
+    "RUN apt-get update && apt-get install -y --no-install-recommends "
+    "git openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*\\n"
+)
+
+def _inject_git_ssh(dockerfile_content: str) -> str:
+    if "openssh-client" in dockerfile_content:
+        return dockerfile_content
+    m = re.search(r"^(# Switch to the non-root user\\n)?USER\\s+\\S+", dockerfile_content, flags=re.MULTILINE)
+    if m:
+        return f"{dockerfile_content[:m.start()]}{_SNIPPET}\\n{dockerfile_content[m.start():]}"
+    w = re.search(r"^WORKDIR\\s+\\S+.*$", dockerfile_content, flags=re.MULTILINE)
+    if w:
+        return f"{dockerfile_content[:w.end()]}\\n\\n{_SNIPPET}{dockerfile_content[w.end():]}"
+    return dockerfile_content
+
+try:
+    from google.adk.cli import cli_deploy
+    from google.adk.cli.deployers import _dockerfile_template
+    _orig_render = _dockerfile_template._render_dockerfile
+    def _patched_render(*args, **kwargs):
+        return _inject_git_ssh(_orig_render(*args, **kwargs))
+    _dockerfile_template._render_dockerfile = _patched_render
+    if hasattr(cli_deploy, "_render_dockerfile"):
+        cli_deploy._render_dockerfile = _patched_render
+except Exception as exc:
+    print(f"Warning: Could not patch ADK Dockerfile template ({exc})", file=sys.stderr)
+
+from google.adk.cli.cli_tools_click import main as adk_main
+sys.argv = ["adk", *sys.argv[1:]]
+sys.exit(adk_main())
+"""
+
+
+def inject_git_ssh_into_dockerfile(dockerfile_content: str) -> str:
+    """Injects git and openssh-client installation into ADK's generated Dockerfile before USER switch."""
+    if "openssh-client" in dockerfile_content:
+        return dockerfile_content
+    user_match = re.search(
+        r"^(# Switch to the non-root user\n)?USER\s+\S+",
+        dockerfile_content,
+        flags=re.MULTILINE,
+    )
+    if user_match:
+        idx = user_match.start()
+        return f"{dockerfile_content[:idx]}{_SYSTEM_APT_INSTALL_SNIPPET}\n{dockerfile_content[idx:]}"
+    workdir_match = re.search(r"^WORKDIR\s+\S+.*$", dockerfile_content, flags=re.MULTILINE)
+    if workdir_match:
+        idx = workdir_match.end()
+        return f"{dockerfile_content[:idx]}\n\n{_SYSTEM_APT_INSTALL_SNIPPET}{dockerfile_content[idx:]}"
+    return dockerfile_content
+
+
+def _resolve_adk_python(agent_dir: str) -> Optional[str]:
+    """Resolves a Python interpreter with google.adk installed for Dockerfile-patched deployment."""
+    venv_py = os.path.abspath(os.path.join(agent_dir, "..", ".venv", "bin", "python3"))
+    candidates = [venv_py, sys.executable]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            check = subprocess.run(
+                [candidate, "-c", "import google.adk.cli.cli_tools_click"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if check.returncode == 0:
+                return candidate
+    return None
+
 
 def normalize_github_repo(raw: Optional[str]) -> str:
     """Normalizes 'owner/repo' or a GitHub SSH/HTTPS URL into canonical 'owner/repo'."""
@@ -294,8 +374,7 @@ def main():
             deploy_key_secret_name=deploy_key_secret_name,
         )
 
-        cmd = [
-            adk_bin,
+        adk_subargs = [
             "deploy",
             "agent_engine",
             f"--project={args.project}",
@@ -305,18 +384,26 @@ def main():
             f"--env_file={temp_env_path}",
         ]
         if args.otel_to_cloud:
-            cmd.append("--otel_to_cloud")
+            adk_subargs.append("--otel_to_cloud")
         if engine_id:
-            cmd.append(f"--agent_engine_id={engine_id}")
-        cmd.append(agent_dir)
+            adk_subargs.append(f"--agent_engine_id={engine_id}")
+        adk_subargs.append(agent_dir)
 
-        print(f"Executing command: {' '.join(cmd)}")
+        display_cmd = [adk_bin, *adk_subargs]
+        print(f"Executing command: {' '.join(display_cmd)} (with git + openssh-client in runtime Dockerfile)")
         if args.dry_run:
             print("[DRY-RUN] Staging validated. Skipping actual remote API call.")
             return 0
 
+        adk_python = _resolve_adk_python(agent_dir)
+        exec_cmd = (
+            [adk_python, "-c", _ADK_DEPLOY_BOOTSTRAP, *adk_subargs]
+            if adk_python
+            else display_cmd
+        )
+
         try:
-            result = subprocess.run(cmd, input="n\n", text=True, check=True)
+            result = subprocess.run(exec_cmd, input="n\n", text=True, check=True)
             print("Customer Service Agent deployed successfully to Vertex AI Agent Engine.")
             return result.returncode
         except subprocess.CalledProcessError as e:

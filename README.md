@@ -108,6 +108,7 @@ google-adk>=1.18.0
 .
 ├── README.md                          # Root documentation + Mermaid architecture diagram
 ├── AGENT.md                           # Master agent ecosystem specification & Secret Manager auth
+├── deploy.sh                          # Automated end-to-end pure shell deployment script (no Terraform)
 ├── deploy_terraform.sh                # Automated end-to-end Terraform deployment script
 ├── reset_demo_state.py                # Safe demo reset utility (BigQuery TRUNCATE + GitHub OKF reset)
 ├── terraform/                         # Terraform Infrastructure as Code configuration
@@ -180,15 +181,17 @@ google-adk>=1.18.0
 
 ## 6. Deploy in a New GCP Project & New GitHub Repository
 
-The entire system can be deployed into a **brand-new Google Cloud project** connected to a **brand-new GitHub repository** using `./deploy_terraform.sh` and the Infrastructure as Code configuration in `terraform/` (see [`terraform/README.md`](terraform/README.md) for the full variable and output reference).
+The entire system can be deployed into a **brand-new Google Cloud project** connected to a **brand-new GitHub repository** using either:
+* **`./deploy.sh`** — pure shell script using only `gcloud`, `bq`, and `python3` (**no Terraform required**; ideal for constrained disk/VM environments)
+* **`./deploy_terraform.sh`** — Infrastructure as Code configuration in `terraform/` (see [`terraform/README.md`](terraform/README.md) for the full variable and output reference).
 
 ### Prerequisites
 
 Install the following tools locally before starting:
 
-* [Terraform](https://developer.hashicorp.com/terraform/downloads) ≥ v1.5.0 (`terraform`)
 * [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) (`gcloud`) and the BigQuery CLI (`bq`)
-* Python 3.10+ (`python3` with `venv`)
+* Python 3.10+ (`python3` with `venv` — on Debian/Ubuntu VMs where `ensurepip` is packaged separately, run `sudo apt-get update && sudo apt-get install -y python3-venv` first)
+* [Terraform](https://developer.hashicorp.com/terraform/downloads) ≥ v1.5.0 (`terraform`) — *only required if using `./deploy_terraform.sh`; not needed for `./deploy.sh`*
 * `git` and OpenSSH (`ssh-keygen`)
 * A GitHub account with permission to create a repository and add a Deploy Key
 * A Google Cloud billing account and IAM permissions to enable APIs and provision resources (`roles/owner` or admin roles for Vertex AI, BigQuery, Secret Manager, Cloud Run, Artifact Registry, Cloud Build, IAM, and Service Usage).
@@ -206,80 +209,101 @@ gcloud projects create <YOUR_GCP_PROJECT_ID> --name="ExpertHub Demo"
 # Set your active project (ensure billing is linked to this project!)
 gcloud config set project <YOUR_GCP_PROJECT_ID>
 
-# Authenticate gcloud CLI and Application Default Credentials (required by Terraform & ADK)
+# Authenticate gcloud CLI
 gcloud auth login
+
+# Enable bootstrap APIs upfront on a brand-new GCP project:
+# - secretmanager: store the GitHub deploy key in Step 4
+# - cloudresourcemanager & serviceusage: required by ADC quota-project setup and `terraform plan`
+gcloud services enable \
+  secretmanager.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  serviceusage.googleapis.com \
+  --project=<YOUR_GCP_PROJECT_ID>
+
+# Authenticate Application Default Credentials (required by Terraform & ADK).
+# Note: If running on a GCE VM, answer 'Y' at the prompt so ADC uses your user
+# account rather than the VM's default metadata service account scopes.
 gcloud auth application-default login
 ```
 
-Enable the Secret Manager API upfront so you can store the GitHub deploy key in Step 4 (a brand-new GCP project will not have it enabled yet):
+#### Step 2: Create the OKF GitHub Repository & Register an `ed25519` SSH Deploy Key
 
-```bash
-gcloud services enable secretmanager.googleapis.com --project=<YOUR_GCP_PROJECT_ID>
-```
-
-#### Step 2: Create a New GitHub Repository for the OKF File (`main` and `new_version` Branches)
-
-ExpertHub stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (the deployed agents authenticate over SSH using the deploy key).
+ExpertHub stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (both the initial push in Step 3 and the deployed agents authenticate over SSH using the deploy key).
 
 1. Create a new empty repository on GitHub (without initializing a README, e.g. `https://github.com/<YOUR_GITHUB_USER_OR_ORG>/experthub-context`).
-2. Initialize it locally with both required branches (`main` for approved live rules and `new_version` for Auditor proposals) and push them to GitHub:
-
-```bash
-mkdir experthub-context && cd experthub-context
-git init -b main
-touch dynamic_context.md
-git add dynamic_context.md
-git commit -m "Initialize OKF dynamic context"
-git remote add origin git@github.com:<YOUR_OKF_GITHUB_REPO>.git
-git push -u origin main
-git checkout -b new_version
-git push -u origin new_version
-cd ..
-```
-
-#### Step 3: Generate an `ed25519` SSH Deploy Key & Register It on GitHub
-
-Generate a dedicated `ed25519` SSH key pair and display the public key:
+2. Generate a dedicated `ed25519` SSH key pair and display the public key:
 
 ```bash
 ssh-keygen -t ed25519 -C "experthub-deploy-key" -f ~/.ssh/experthub_deploy_key -N ""
 cat ~/.ssh/experthub_deploy_key.pub
 ```
 
-In your OKF GitHub repository:
-1. Open **Settings → Deploy keys → Add deploy key**.
-2. Give it a title (e.g., `experthub-agent-deploy-key`) and paste the full output of `~/.ssh/experthub_deploy_key.pub`.
-3. Check **Allow write access** (required so the Auditor Agent can push proposed OKF rules to `new_version`).
-4. Click **Add key**.
+3. In your OKF GitHub repository:
+   * Open **Settings → Deploy keys → Add deploy key**.
+   * Give it a title (e.g., `experthub-agent-deploy-key`) and paste the full output of `~/.ssh/experthub_deploy_key.pub`.
+   * Check **Allow write access** (required for pushing the initial branches and so the Auditor Agent can push proposed OKF rules to `new_version`).
+   * Click **Add key**.
+
+#### Step 3: Initialize the OKF Repository (`main` and `new_version` Branches)
+
+Initialize the repository locally with both required branches (`main` for approved live rules and `new_version` for Auditor proposals) and push them to GitHub using the deploy key registered in Step 2:
+
+```bash
+# Configure Git identity if not already set on this machine
+git config --global user.name "<YOUR_NAME>"
+git config --global user.email "<YOUR_EMAIL>"
+
+mkdir -p experthub-context && cd experthub-context
+git init -b main
+touch dynamic_context.md
+git add dynamic_context.md
+git commit -m "Initialize OKF dynamic context"
+git remote add origin git@github.com:<YOUR_GITHUB_USER_OR_ORG>/experthub-context.git
+
+GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin main
+git checkout -b new_version
+GIT_SSH_COMMAND="ssh -i ~/.ssh/experthub_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin new_version
+cd ..
+```
 
 #### Step 4: Store the Private Deploy Key in GCP Secret Manager
 
 Pre-create the Secret Manager secret in your GCP project and upload the private key. Terraform reads this existing secret and grants `roles/secretmanager.secretAccessor` IAM permissions to your Cloud Run and Vertex AI Agent Engine service accounts:
 
 ```bash
+export PROJECT_ID=<YOUR_GCP_PROJECT_ID>
+
 # Ensure Secret Manager API is enabled (safe to re-run)
-gcloud services enable secretmanager.googleapis.com --project=<YOUR_GCP_PROJECT_ID>
+gcloud services enable secretmanager.googleapis.com --project=$PROJECT_ID
 
 # Create the secret and upload the private SSH deploy key
 gcloud secrets create github-deploy-key \
   --replication-policy="automatic" \
-  --project=<YOUR_GCP_PROJECT_ID>
+  --project=$PROJECT_ID
 
 gcloud secrets versions add github-deploy-key \
-  --data-file=~/.ssh/experthub_deploy_key \
-  --project=<YOUR_GCP_PROJECT_ID>
+      --data-file ~/.ssh/experthub_deploy_key \
+      --project="$PROJECT_ID"
 ```
 
 *(If you prefer a custom secret name instead of `github-deploy-key`, pass `--github-deploy-key-secret <SECRET_NAME>` to `./deploy_terraform.sh` or set `github_deploy_key_secret_name` in Terraform.)*
 
-#### Step 5: Clone This Repository & Deploy with `./deploy_terraform.sh`
+#### Step 5: Clone This Repository & Deploy (`./deploy.sh` or `./deploy_terraform.sh`)
 
-Clone this repository and run `./deploy_terraform.sh` from the repository root:
+Clone this repository and run **`./deploy.sh`** (no Terraform required) or **`./deploy_terraform.sh`** from the repository root:
 
 ```bash
 git clone <YOUR_REPO_URL>
 cd experthub
 
+# Option A: Pure shell deployment (no Terraform required; uses only gcloud, bq, python3)
+./deploy.sh \
+  --project <YOUR_GCP_PROJECT_ID> \
+  --okf-repo <YOUR_OKF_GITHUB_REPO> \
+  -y
+
+# Option B: Terraform deployment
 ./deploy_terraform.sh \
   --project <YOUR_GCP_PROJECT_ID> \
   --okf-repo <YOUR_OKF_GITHUB_REPO> \
@@ -287,6 +311,8 @@ cd experthub
 ```
 
 *`--okf-repo` is required (no default) and accepts `owner/repo` or a full GitHub SSH/HTTPS URL. If you used a custom Secret Manager secret name in Step 4, add `--github-deploy-key-secret <SECRET_NAME>`.*
+
+`./deploy.sh` provides full parity with `./deploy_terraform.sh` (including `--dry-run`, `--build-image`, `--skip-agents`, `--create-service-account`, `--service-account`, `--allow-public-allusers`, `--enable-iap`, and `--iap-member`), reuses any pre-installed `adk`/`vertexai` Python environment before falling back to `.venv` with `pip install --no-cache-dir`, and is safe to re-run idempotently.
 
 On a clean project, `./deploy_terraform.sh` automatically:
 1. Validates `terraform`, `gcloud`, `bq`, `python3`, active `gcloud` + ADC authentication, and that the pre-created Secret Manager secret exists with an enabled version.
@@ -333,11 +359,11 @@ On a clean project, `./deploy_terraform.sh` automatically:
 Running `./deploy_terraform.sh` (or `terraform apply` inside `terraform/`) provisions and wires together:
 
 1. **Google Cloud APIs:** Enables `aiplatform`, `run`, `secretmanager`, `bigquery`, `bigqueryconnection`, `bigquerystorage`, `cloudbuild`, `artifactregistry`, `cloudresourcemanager`, `compute`, `iam`, `serviceusage`, `storage`, `logging`, `monitoring`, `cloudtrace`, `telemetry`, and conditionally `iap` when `enable_iap = true`.
-2. **IAM Roles:** Grants required roles to both the Cloud Run application service account (`<project-number>-compute@developer.gserviceaccount.com` by default, or a dedicated `experthub-app-sa`) and the Vertex AI Reasoning Engine service agent (`service-<project-number>@gcp-sa-aiplatform-re.iam.gserviceaccount.com`).
-3. **BigQuery Datasets, Table & Vertex AI Connection:** Creates datasets `agent_telemetry` and `demo`, table `demo.customer_ratings`, and Cloud Resource connection `us.gemini` (with `roles/aiplatform.user` granted to its connection service account for BigQuery `AI.*` SQL functions).
+2. **IAM Roles:** Grants required roles to both the Cloud Run application service account (`<project-number>-compute@developer.gserviceaccount.com` by default, or a dedicated `experthub-app-sa`) and the Vertex AI Reasoning Engine service agent (`service-<project-number>@gcp-sa-aiplatform-re.iam.gserviceaccount.com`, including `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/bigquery.connectionUser`, `roles/secretmanager.secretAccessor`, and `roles/aiplatform.user`).
+3. **BigQuery Datasets, Table & Vertex AI Connection:** Creates datasets `agent_telemetry` and `demo`, table `demo.customer_ratings`, and Cloud Resource connection `us.gemini` (with `roles/aiplatform.user` granted to its connection service account and `roles/bigquery.connectionUser` granted to the Reasoning Engine service agent so the Auditor Agent can execute BigQuery `AI.*` SQL functions).
 4. **Secret Manager IAM:** Reads your pre-created Secret Manager deploy-key secret (`github-deploy-key` by default, configurable via `github_deploy_key_secret_name`) and binds `roles/secretmanager.secretAccessor` permissions.
 5. **Artifact Registry & Cloud Build:** Creates the Docker repository (`cloud-run-source-deploy` by default) and builds/pushes the frontend container image via Cloud Build (`BUILD_REVISION_HASH` triggers a fresh Cloud Run revision on rebuilds).
-6. **Vertex AI Agent Engine (3 Agents):** Deploys `customer_service_agent`, `customer_agent`, and `auditor_agent` with OpenTelemetry cloud export enabled (`--otel_to_cloud`) and wired to `okf_github_repo` and `github_deploy_key_secret_name`.
+6. **Vertex AI Agent Engine (3 Agents):** Deploys `customer_service_agent`, `customer_agent`, and `auditor_agent` with OpenTelemetry cloud export enabled (`--otel_to_cloud`), `okf_github_repo` and `github_deploy_key_secret_name` wired in, and `git` + `openssh-client` installed into the `customer_service_agent` and `auditor_agent` runtime containers for GitHub SSH deploy-key sync.
 7. **Cloud Run Frontend:** Deploys `experthub-frontend` with always-allocated CPU (`cpu_idle = false`), Vertex AI environment variables, Agent Engine IDs, and optional Identity-Aware Proxy protection (`enable_iap = true`, `iap_members = [...]`).
 
 ### Native Terraform Workflow
@@ -370,7 +396,10 @@ Key Terraform outputs include `frontend_url`, `bigquery_datasets`, `customer_rat
     --project=<YOUR_GCP_PROJECT_ID>
   ```
   *(All Gemini model calls use Vertex AI IAM / ADC via `GOOGLE_GENAI_USE_VERTEXAI=true` and BigQuery `AI.*` functions via the `us.gemini` connection — no Gemini API key is needed.)*
-* **Single Deployment Path:** Terraform (`./deploy_terraform.sh` or native `terraform apply`) is the unified deployment path for the entire stack. Individual agents can also be redeployed directly with:
+* **First-Run IAM Propagation & `.venv` Recovery:**
+  * On a brand-new GCP project, IAM bindings granted to the default Compute Engine / Cloud Build service account (`roles/serviceusage.serviceUsageConsumer`) can take 1–2 minutes to propagate. If `gcloud builds submit` fails on the first run with `PERMISSION_DENIED: Caller does not have required permission to use project ...`, wait ~60 seconds and re-run `./deploy_terraform.sh` (which is idempotent).
+  * If `python3 -m venv .venv` fails on Debian/Ubuntu before `python3-venv` is installed, it leaves behind a partial `.venv/bin/python3` without `pip`. Install `python3-venv` (`sudo apt-get update && sudo apt-get install -y python3-venv`) and remove the incomplete `.venv` directory (`rm -rf .venv`) before re-running `./deploy_terraform.sh`.
+* **Single Deployment Path:** `./deploy.sh` and `./deploy_terraform.sh` (or native `terraform apply`) are the unified deployment paths for the entire stack. Individual agents can also be redeployed directly using their `deploy.py` wrapper (always use `<agent_dir>/deploy.py` rather than bare `adk deploy agent_engine`, as `deploy.py` injects `OKF_GITHUB_REPO`, `GITHUB_DEPLOY_KEY_SECRET_NAME`, and the `git` + `openssh-client` packages required in the Agent Engine container for GitHub SSH sync):
   ```bash
   OKF_GITHUB_REPO=<YOUR_OKF_GITHUB_REPO> \
   python <agent_dir>/deploy.py --project=<YOUR_GCP_PROJECT_ID> --region=us-central1 --otel_to_cloud
