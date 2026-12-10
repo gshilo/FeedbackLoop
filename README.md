@@ -298,7 +298,7 @@ gcloud secrets versions add github-deploy-key \
 Clone this repository and run **`./deploy.sh`** (no Terraform required) or **`./deploy_terraform.sh`** from the repository root:
 
 ```bash
-git clone <YOUR_REPO_URL>
+git clone https://github.com/gshilo/FeedbackLoop.git
 cd FeedbackLoop
 
 # Option A: Pure shell deployment (no Terraform required; uses only gcloud, bq, python3)
