@@ -260,10 +260,6 @@ cat ~/.ssh/feedbackloop_deploy_key.pub
 Initialize the repository locally with both required branches (`main` for approved live rules and `new_version` for Auditor proposals) and push them to GitHub using the deploy key registered in Step 2:
 
 ```bash
-# Configure Git identity if not already set on this machine
-git config --global user.name "<YOUR_NAME>"
-git config --global user.email "<YOUR_EMAIL>"
-
 mkdir -p feedbackloop-context && cd feedbackloop-context
 git init -b main
 touch dynamic_context.md
