@@ -142,9 +142,19 @@ google-adk>=1.18.0
 
 ## 5. Local Execution & Testing
 
-1. **Activate the Virtual Environment & Export Required Environment Variables:**
+1. **Install `git` & Python `venv` (if missing), Create the Virtual Environment & Export Environment Variables:**
    ```bash
+   # On fresh Debian/Ubuntu machines (including GCE VMs), ensure git and venv are installed:
+   sudo apt-get update && sudo apt-get install -y git python3-venv
+
+   # Create and activate the virtual environment, then install dependencies:
+   python3 -m venv .venv
    source .venv/bin/activate
+   pip install --upgrade pip
+   pip install -r customer_service_agent/requirements.txt \
+               -r customer_agent/requirements.txt \
+               -r auditor_agent/requirements.txt \
+               -r frontend/requirements.txt
 
    export YOUR_GCP_PROJECT_ID="my-gcp-project-id"
    export YOUR_OKF_GITHUB_REPO="my-org/feedbackloop-context"   # owner/repo or SSH/HTTPS URL
@@ -180,11 +190,11 @@ The entire system can be deployed into a **brand-new Google Cloud project** conn
 
 ### Prerequisites
 
-Install the following tools locally before starting:
+Ensure the following tools and accounts are available before starting:
 
 * [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) (`gcloud`) and the BigQuery CLI (`bq`)
-* Python 3.10+ (`python3` with `venv` — on Debian/Ubuntu VMs where `ensurepip` is packaged separately, run `sudo apt-get update && sudo apt-get install -y python3-venv` first)
-* `git` and OpenSSH (`ssh-keygen`)
+* `git` and OpenSSH (`ssh-keygen`) — often **not** pre-installed on minimal Debian/Ubuntu VMs
+* Python 3.10+ with the `venv` module (`python3-venv`, or `python3.<minor>-venv` matching your `python3 --version` — packaged separately on Debian/Ubuntu VMs)
 * A GitHub account with permission to create a repository and add a Deploy Key
 * A Google Cloud billing account and IAM permissions to enable APIs and provision resources (`roles/owner` or admin roles for Vertex AI, BigQuery, Secret Manager, Cloud Run, Artifact Registry, Cloud Build, IAM, and Service Usage).
 
@@ -197,7 +207,22 @@ export YOUR_GCP_PROJECT_ID="my-gcp-project-id"
 export YOUR_OKF_GITHUB_REPO="my-github-user/feedbackloop-context"
 ```
 
-#### Step 1: Create (or Select) a GCP Project, Enable Billing & Authenticate
+#### Step 1: Install `git` and Python `venv`
+
+On fresh Linux VMs (such as Debian/Ubuntu Compute Engine instances), `git` and Python's `venv` (`ensurepip`) module are typically missing and must be installed before initializing the OKF repository or running `./deploy.sh`:
+
+```bash
+# Debian / Ubuntu (including Google Compute Engine VMs)
+sudo apt-get update && sudo apt-get install -y git python3-venv openssh-client
+
+# Verify both git and python3 venv are available
+git --version
+python3 -m venv --help >/dev/null && echo "python3 venv is ready"
+```
+
+*(If your machine uses a non-default Python minor version—for example `python3.14`—and `python3 -m venv` still reports `ensurepip is not available`, install the version-specific package such as `sudo apt-get install -y python3.14-venv`. On RHEL/Rocky/Fedora, run `sudo dnf install -y git python3 openssh-clients`; on macOS, run `xcode-select --install` or `brew install git python`.)*
+
+#### Step 2: Create (or Select) a GCP Project, Enable Billing & Authenticate
 
 Create a new GCP project (or pick an existing empty one), link it to a billing account in the [Google Cloud Billing Console](https://console.cloud.google.com/billing) (or via `gcloud billing projects link`), and authenticate both the `gcloud` CLI and Application Default Credentials (ADC):
 
@@ -212,7 +237,7 @@ gcloud config set project "$YOUR_GCP_PROJECT_ID"
 gcloud auth login
 
 # Enable bootstrap APIs upfront on a brand-new GCP project:
-# - secretmanager: store the GitHub deploy key in Step 4
+# - secretmanager: store the GitHub deploy key in Step 5
 # - cloudresourcemanager & serviceusage: required by ADC quota-project setup
 gcloud services enable \
   secretmanager.googleapis.com \
@@ -226,9 +251,9 @@ gcloud services enable \
 gcloud auth application-default login
 ```
 
-#### Step 2: Create the OKF GitHub Repository & Register an `ed25519` SSH Deploy Key
+#### Step 3: Create the OKF GitHub Repository & Register an `ed25519` SSH Deploy Key
 
-FeedbackLoop stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (both the initial push in Step 3 and the deployed agents authenticate over SSH using the deploy key).
+FeedbackLoop stores self-improving Open Knowledge Format (`dynamic_context.md`) rules in a dedicated GitHub repository that you own. The repository can be **private or public** (both the initial push in Step 4 and the deployed agents authenticate over SSH using the deploy key).
 
 1. Create a new empty repository on GitHub matching `$YOUR_OKF_GITHUB_REPO` (without initializing a README, e.g. `https://github.com/$YOUR_OKF_GITHUB_REPO`).
 2. Generate a dedicated `ed25519` SSH key pair and display the public key:
@@ -244,16 +269,16 @@ cat ~/.ssh/feedbackloop_deploy_key.pub
    * Check **Allow write access** (required for pushing the initial branches and so the Auditor Agent can push proposed OKF rules to `new_version`).
    * Click **Add key**.
 
-#### Step 3: Initialize the OKF Repository (`main` and `new_version` Branches)
+#### Step 4: Initialize the OKF Repository (`main` and `new_version` Branches)
 
-Initialize the repository locally with both required branches (`main` for approved live rules and `new_version` for Auditor proposals) and push them to GitHub using the deploy key registered in Step 2:
+Initialize the repository locally with both required branches (`main` for approved live rules and `new_version` for Auditor proposals) and push them to GitHub using the deploy key registered in Step 3:
 
 ```bash
 mkdir -p feedbackloop-context && cd feedbackloop-context
 git init -b main
 touch dynamic_context.md
 git add dynamic_context.md
-git commit -m "Initialize OKF dynamic context"
+git -c user.name="FeedbackLoop Admin" -c user.email="admin@feedbackloop.local" commit -m "Initialize OKF dynamic context"
 git remote add origin "git@github.com:${YOUR_OKF_GITHUB_REPO}.git"
 
 GIT_SSH_COMMAND="ssh -i ~/.ssh/feedbackloop_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git push -u origin main
@@ -262,7 +287,7 @@ GIT_SSH_COMMAND="ssh -i ~/.ssh/feedbackloop_deploy_key -o IdentitiesOnly=yes -o 
 cd ..
 ```
 
-#### Step 4: Store the Private Deploy Key in GCP Secret Manager
+#### Step 5: Store the Private Deploy Key in GCP Secret Manager
 
 Pre-create the Secret Manager secret in your GCP project and upload the private key. `./deploy.sh` verifies this existing secret and grants `roles/secretmanager.secretAccessor` IAM permissions to your Cloud Run and Vertex AI Agent Engine service accounts:
 
@@ -282,13 +307,16 @@ gcloud secrets versions add github-deploy-key \
 
 *(If you prefer a custom secret name instead of `github-deploy-key`, pass `--github-deploy-key-secret <SECRET_NAME>` to `./deploy.sh` or set `GITHUB_DEPLOY_KEY_SECRET_NAME`.)*
 
-#### Step 5: Clone This Repository & Deploy (`./deploy.sh`)
+#### Step 6: Clone This Repository, Prepare `.venv` & Deploy (`./deploy.sh`)
 
-Clone this repository and run **`./deploy.sh`** from the repository root:
+Clone this repository, create/activate the local Python virtual environment (`.venv`), and run **`./deploy.sh`** from the repository root:
 
 ```bash
 git clone https://github.com/gshilo/FeedbackLoop.git
 cd FeedbackLoop
+
+python3 -m venv .venv
+source .venv/bin/activate
 
 ./deploy.sh \
   --project "$YOUR_GCP_PROJECT_ID" \
@@ -296,9 +324,9 @@ cd FeedbackLoop
   -y
 ```
 
-*`--okf-repo` is required (no default) and accepts `owner/repo` or a full GitHub SSH/HTTPS URL. If you used a custom Secret Manager secret name in Step 4, add `--github-deploy-key-secret <SECRET_NAME>`.*
+*`--okf-repo` is required (no default) and accepts `owner/repo` or a full GitHub SSH/HTTPS URL. If you used a custom Secret Manager secret name in Step 5, add `--github-deploy-key-secret <SECRET_NAME>`.*
 
-`./deploy.sh` reuses any pre-installed `adk`/`vertexai` Python environment before falling back to `.venv` with `pip install --no-cache-dir`, and is safe to re-run idempotently.
+`./deploy.sh` automatically installs all required ADK and Vertex AI agent dependencies into `.venv` (with `--no-cache-dir`) if not already installed, and is safe to re-run idempotently.
 
 On a clean project, `./deploy.sh` automatically:
 1. Validates `gcloud`, `bq`, `python3`, active `gcloud` + ADC authentication, and that the pre-created Secret Manager secret exists with an enabled version.
@@ -307,9 +335,9 @@ On a clean project, `./deploy.sh` automatically:
 4. Deploys all three Vertex AI Agent Engine agents, binds Reasoning Engine service agent IAM roles, and wires the resolved Agent Engine IDs into Cloud Run.
 5. Prints the deployed Cloud Run frontend URL and health-check command upon completion.
 
-#### Step 6: Verify & Run the Self-Improving Loop
+#### Step 7: Verify & Run the Self-Improving Loop
 
-1. Open the Cloud Run frontend URL printed at the end of Step 5.
+1. Open the Cloud Run frontend URL printed at the end of Step 6.
 2. In **Tab 1 (Live Conversation)**, click **Start conversation** a few times to run baseline support chats (note the dry, gatekeeping baseline demeanor and 2–3 star ratings).
 3. Click **Run Auditor Agent** to analyze BigQuery telemetry and customer ratings and push synthesized OKF rules to `dynamic_context.md` on the `new_version` branch of your OKF GitHub repository.
 4. In your OKF GitHub repository, open a Pull Request from `new_version` → `main`, review the generated OKF rules, and **Merge** it into `main`.
@@ -362,7 +390,7 @@ Running `./deploy.sh` provisions and wires together:
 
 ### Deployment Notes
 
-* **Secret Manager Deploy Key:** Credentials are never hardcoded or stored in repository files. Pre-create the secret in Secret Manager before running `./deploy.sh` (see Step 4 above). To rotate the key later, add a new version:
+* **Secret Manager Deploy Key:** Credentials are never hardcoded or stored in repository files. Pre-create the secret in Secret Manager before running `./deploy.sh` (see Step 5 above). To rotate the key later, add a new version:
   ```bash
   gcloud secrets versions add github-deploy-key \
     --data-file=~/.ssh/feedbackloop_deploy_key \
@@ -388,6 +416,9 @@ Running `./deploy.sh` provisions and wires together:
 To reset the demo environment to a clean slate (reusing `YOUR_GCP_PROJECT_ID` and `YOUR_OKF_GITHUB_REPO` from Section 6, or setting `OKF_GITHUB_REPO` / `GITHUB_DEPLOY_KEY_SECRET_NAME` directly):
 
 ```bash
+# Activate the virtual environment (created during deployment)
+source .venv/bin/activate
+
 # Preview what will be reset (both BigQuery and Git by default)
 python3 reset_demo_state.py \
   --project "$YOUR_GCP_PROJECT_ID" \
