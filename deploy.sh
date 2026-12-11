@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # deploy.sh
-# Pure shell deployment script for the ApexHome & Electro (FeedbackLoop) demo.
-# Zero-Terraform equivalent of deploy_terraform.sh + terraform/main.tf.
+# Automated shell deployment script for the ApexHome & Electro (FeedbackLoop) demo.
 # Supports both brand-new empty GCP projects and idempotent re-runs.
 # ==============================================================================
 set -euo pipefail
@@ -25,12 +24,12 @@ FRONTEND_IMAGE=""
 OKF_REPO_ARG=""
 GITHUB_DEPLOY_KEY_SECRET_ARG=""
 
-# Service Account parameters (parity with terraform/variables.tf)
+# Service Account parameters
 CREATE_SA=false
 EXISTING_SA_EMAIL=""
 SERVICE_ACCOUNT_ID="feedbackloop-app-sa"
 
-# Cloud Run access parameters (parity with terraform/variables.tf)
+# Cloud Run access parameters
 INVOKER_IAM_DISABLED=true
 ALLOW_PUBLIC_ALLUSERS=false
 ENABLE_IAP=false
@@ -40,7 +39,7 @@ print_usage() {
     cat <<'EOF'
 Usage: ./deploy.sh --okf-repo <owner/repo|url> [OPTIONS]
 
-Pure shell deployment script for FeedbackLoop (no Terraform required).
+Automated shell deployment script for FeedbackLoop.
 Requires only: gcloud, bq, python3.
 
 Required:
@@ -257,7 +256,7 @@ if [[ ${#IAP_MEMBERS[@]} -eq 0 && -n "${IAP_MEMBERS_CSV:-}" ]]; then
 fi
 
 echo "========================================================================"
-echo " ApexHome & Electro Demo: Shell Automated Deployment (No Terraform)"
+echo " ApexHome & Electro Demo: Automated Shell Deployment"
 echo "========================================================================"
 
 # ==============================================================================
@@ -381,7 +380,7 @@ for key, rel in files.items():
             hashes[key] = hashlib.sha256(f.read()).hexdigest()
     else:
         hashes[key] = ""
-# Match Terraform's sha256(jsonencode(...)) compact JSON formatting (no whitespace)
+# Compute deterministic digest over compact sorted JSON formatting (no whitespace)
 print(hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest())
 PYEOF
 }

@@ -439,11 +439,10 @@ class TestAuditorGitHubSync(unittest.TestCase):
                 # Idempotent on repeated calls
                 self.assertEqual(patched, deploy_mod.inject_git_ssh_into_dockerfile(patched))
 
-        for rel_path in ("terraform/main.tf", "deploy.sh"):
-            full_path = os.path.join(REPO_ROOT, rel_path)
-            with open(full_path, "r", encoding="utf-8") as f:
-                text = f.read()
-            self.assertIn("roles/bigquery.connectionUser", text, f"Missing connectionUser in {rel_path}")
+        deploy_sh_path = os.path.join(REPO_ROOT, "deploy.sh")
+        with open(deploy_sh_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("roles/bigquery.connectionUser", text, "Missing connectionUser in deploy.sh")
 
 
 if __name__ == "__main__":

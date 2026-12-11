@@ -15,16 +15,6 @@ __pycache__/
 build/
 dist/
 
-# Terraform binaries and state
-**/.terraform/
-**/terraform.tfstate.d/
-*.tfstate
-*.tfstate.*
-*.tfstate.backup
-*.tfvars
-!*.tfvars.example
-crash.log
-
 # Temporary build & deployment dirs
 customer_service_agent_tmp*/
 customer_agent_tmp*/

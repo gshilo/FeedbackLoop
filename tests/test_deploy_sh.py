@@ -257,31 +257,74 @@ exit 0
         self.assertIn("Failed to create Service account 'custom-sa@demo-proj.iam.gserviceaccount.com'", res.stderr)
         self.assertIn("PERMISSION_DENIED", res.stderr)
 
-    def test_terraform_parity_apis_iam_roles_and_cloud_run_spec(self):
-        """Verifies deploy.sh provisions the exact same APIs, IAM roles, env vars, and probe as terraform/main.tf."""
-        import re
-
-        main_tf = (REPO_ROOT / "terraform" / "main.tf").read_text(encoding="utf-8")
+    def test_deploy_sh_apis_iam_roles_and_cloud_run_spec(self):
+        """Verifies deploy.sh provisions all required APIs, IAM roles, Cloud Run env vars, and startup probe."""
         deploy_sh = DEPLOY_SH.read_text(encoding="utf-8")
 
-        def _extract_hcl_list(block_name: str) -> set[str]:
-            m = re.search(rf"{block_name}\s*=\s*\[(.*?)\]", main_tf, flags=re.DOTALL)
-            self.assertIsNotNone(m, f"Could not find {block_name} in terraform/main.tf")
-            return set(re.findall(r'"([^"]+)"', m.group(1)))
-
-        for api in _extract_hcl_list("base_required_services"):
-            self.assertIn(f'"{api}"', deploy_sh, f"API {api} from terraform/main.tf missing in deploy.sh")
+        base_required_services = {
+            "aiplatform.googleapis.com",
+            "run.googleapis.com",
+            "secretmanager.googleapis.com",
+            "bigquery.googleapis.com",
+            "bigqueryconnection.googleapis.com",
+            "bigquerystorage.googleapis.com",
+            "cloudbuild.googleapis.com",
+            "artifactregistry.googleapis.com",
+            "cloudresourcemanager.googleapis.com",
+            "compute.googleapis.com",
+            "iam.googleapis.com",
+            "serviceusage.googleapis.com",
+            "storage.googleapis.com",
+            "logging.googleapis.com",
+            "monitoring.googleapis.com",
+            "cloudtrace.googleapis.com",
+            "telemetry.googleapis.com",
+        }
+        for api in base_required_services:
+            self.assertIn(f'"{api}"', deploy_sh, f"Required API {api} missing in deploy.sh")
         self.assertIn('"iap.googleapis.com"', deploy_sh)
 
-        for role in _extract_hcl_list("sa_roles"):
+        sa_roles = {
+            "roles/secretmanager.secretAccessor",
+            "roles/aiplatform.user",
+            "roles/serviceusage.serviceUsageConsumer",
+            "roles/run.invoker",
+            "roles/storage.admin",
+            "roles/artifactregistry.writer",
+            "roles/logging.logWriter",
+            "roles/cloudbuild.builds.builder",
+        }
+        for role in sa_roles:
             self.assertIn(f'"{role}"', deploy_sh, f"App SA role {role} missing in deploy.sh")
 
-        for role in _extract_hcl_list("reasoning_engine_roles"):
+        reasoning_engine_roles = {
+            "roles/aiplatform.user",
+            "roles/bigquery.dataEditor",
+            "roles/bigquery.jobUser",
+            "roles/bigquery.connectionUser",
+            "roles/secretmanager.secretAccessor",
+            "roles/storage.objectAdmin",
+            "roles/serviceusage.serviceUsageConsumer",
+            "roles/cloudtrace.agent",
+            "roles/logging.logWriter",
+        }
+        for role in reasoning_engine_roles:
             self.assertIn(f'"{role}"', deploy_sh, f"Reasoning Engine role {role} missing in deploy.sh")
 
-        tf_env_names = set(re.findall(r'env\s*\{\s*name\s*=\s*"([^"]+)"', main_tf))
-        self.assertEqual(len(tf_env_names), 11)
-        for env_name in tf_env_names:
+        expected_env_names = {
+            "GOOGLE_CLOUD_PROJECT",
+            "GCP_REGION",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_LOCATION",
+            "VERTEX_AI_LOCATION",
+            "OKF_GITHUB_REPO",
+            "GITHUB_DEPLOY_KEY_SECRET_NAME",
+            "CUSTOMER_SERVICE_AGENT_ID",
+            "CUSTOMER_AGENT_ID",
+            "AUDITOR_AGENT_ID",
+            "BUILD_REVISION_HASH",
+        }
+        for env_name in expected_env_names:
             self.assertIn(f'"{env_name}=', deploy_sh, f"Cloud Run env var {env_name} missing in deploy.sh")
 
         self.assertIn("periodSeconds=240,timeoutSeconds=240,failureThreshold=1,tcpSocket.port=8080", deploy_sh)

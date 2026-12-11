@@ -44,7 +44,7 @@ pydantic>=2.10.0
 To build and deploy the frontend container to Cloud Run with public access:
 
 ```bash
-# Build and deploy from repository root (or run ./deploy_terraform.sh --build-image)
+# Build and deploy from repository root (or run ./deploy.sh --build-image --skip-agents)
 gcloud run deploy feedbackloop-frontend \
     --source . \
     --region us-central1 \

@@ -147,7 +147,7 @@ These library specifications and telemetry settings ensure audit executions, too
 ---
 
 ## 8. Vertex AI Agent Engine Deployment & Reasoning Engine Instance
-* **Reasoning Engine ID:** `<REASONING_ENGINE_ID>` (available in Terraform output `vertex_ai_agent_ids`)
+* **Reasoning Engine ID:** `<REASONING_ENGINE_ID>` (printed by `./deploy.sh`)
 * **Resource Name:** `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/us-central1/reasoningEngines/<REASONING_ENGINE_ID>`
 * **Redeployment Command:**
   ```bash

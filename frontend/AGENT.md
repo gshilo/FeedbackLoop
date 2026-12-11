@@ -80,12 +80,12 @@ These library standards provide comprehensive Cloud Logging capture, OpenTelemet
 
 ## 6. Cloud Run Deployment & Service Configuration
 * **Service Name:** `feedbackloop-frontend`
-* **Live Service URL:** `<YOUR_CLOUD_RUN_URL>` (available in Terraform output `frontend_url`)
-* **Associated Agent Engine IDs** (available in Terraform output `vertex_ai_agent_ids`):
+* **Live Service URL:** `<YOUR_CLOUD_RUN_URL>` (printed by `./deploy.sh`)
+* **Associated Agent Engine IDs** (printed by `./deploy.sh`):
   * `CUSTOMER_SERVICE_AGENT_ID`: `<CUSTOMER_SERVICE_REASONING_ENGINE_ID>`
   * `CUSTOMER_AGENT_ID`: `<CUSTOMER_SIMULATOR_REASONING_ENGINE_ID>`
   * `AUDITOR_AGENT_ID`: `<AUDITOR_REASONING_ENGINE_ID>`
-* **Redeployment Command** (or run `./deploy_terraform.sh --build-image`):
+* **Redeployment Command** (or run `./deploy.sh --build-image --skip-agents`):
   ```bash
   gcloud run deploy feedbackloop-frontend \
       --source . \

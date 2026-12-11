@@ -99,14 +99,14 @@ All agents and services adhere to the following dependency and telemetry baselin
 
 ## 6. Deployed Vertex AI Agent Engine Endpoints & Reasoning Engine IDs
 
-After deploying with `./deploy_terraform.sh` (or `terraform apply`), Terraform outputs the provisioned resource identifiers and URLs for your GCP project:
+After deploying with `./deploy.sh`, the script prints the provisioned resource identifiers and URLs for your GCP project:
 
-| Component | Architecture | Resource Identifier Pattern | Terraform Output |
-| :--- | :--- | :--- | :--- |
-| **Customer Service Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
-| **Customer Simulator Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
-| **Auditor Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` | `vertex_ai_agent_ids` |
-| **Frontend Web Application** | Google Cloud Run | Service: `feedbackloop-frontend` (`<YOUR_CLOUD_RUN_URL>`) | `frontend_url` |
+| Component | Architecture | Resource Identifier Pattern |
+| :--- | :--- | :--- |
+| **Customer Service Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` |
+| **Customer Simulator Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` |
+| **Auditor Agent** | Vertex AI Agent Engine | `projects/<YOUR_GCP_PROJECT_NUMBER>/locations/<REGION>/reasoningEngines/<REASONING_ENGINE_ID>` |
+| **Frontend Web Application** | Google Cloud Run | Service: `feedbackloop-frontend` (`<YOUR_CLOUD_RUN_URL>`) |
 
 ### Component Redeployment Commands:
 ```bash
@@ -133,7 +133,7 @@ python auditor_agent/deploy.py \
     --agent_engine_id=<REASONING_ENGINE_ID> \
     --otel_to_cloud
 
-# Redeploy Frontend Web Application to Google Cloud Run (or run ./deploy_terraform.sh --build-image)
+# Redeploy Frontend Web Application to Google Cloud Run (or run ./deploy.sh --build-image --skip-agents)
 gcloud run deploy feedbackloop-frontend \
     --source . \
     --region us-central1 \
