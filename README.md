@@ -1,6 +1,6 @@
 # FeedbackLoop: Self-Improving Agent Feedback Loop & Dynamic Context Demonstration
 
-**FeedbackLoop** is an end-to-end, enterprise-grade demonstration of an **Autonomous Agent Feedback Loop and Self-Improving Agent System** built with **Google Agent Development Kit (ADK 2.0)**, **Gemini 3.8 Flash**, **Vertex AI Agent Engine**, **BigQuery**, **Cloud Secret Manager**, and **Cloud Run** for an electronics and home appliances e-commerce platform (**ApexHome & Electro**).
+**FeedbackLoop** is an end-to-end demonstration of an **Autonomous Agent Feedback Loop and Self-Improving Agent System** built with **Google Agent Development Kit (ADK 2.0)**, **Gemini 3.8 Flash**, **Vertex AI Agent Engine**, **BigQuery**, **Cloud Secret Manager**, and **Cloud Run** for an electronics and home appliances e-commerce platform (**ApexHome & Electro**).
 
 > [!IMPORTANT]
 > **Agent Engine Logging & Observability Requirements:** In order to enable logging, telemetry, and Observability settings in Vertex AI Agent Engine (preventing the "Observability settings are not available for this agent" error), ensure all agents use `google-cloud-aiplatform[agent_engines]` ≥ v1.126.1 and `google-adk` ≥ v1.18.0, and are deployed with `--otel_to_cloud` / `GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true`.
@@ -343,51 +343,6 @@ On a clean project, `./deploy.sh` automatically:
 4. In your OKF GitHub repository, open a Pull Request from `new_version` → `main`, review the generated OKF rules, and **Merge** it into `main`.
 5. Back in the web UI, click **Show instructions** to confirm the merged dynamic OKF directives are loaded, then run a new conversation to observe the improved support behavior and higher CSAT scores—and explore **Tab 2 (Telemetry & Analytics)** and **Tab 3 (Customer Analysis)**.
 
-### Configuration Reference
-
-| Setting | `./deploy.sh` Flag | `reset_demo_state.py` Flag | Runtime Env Var | Default / Format |
-| :--- | :--- | :--- | :--- | :--- |
-| **OKF GitHub Repository** | `--okf-repo` | `--okf-repo` | `OKF_GITHUB_REPO` | **Required (no default)**; accepts `owner/repo` or full GitHub SSH/HTTPS URL |
-| **Secret Manager Deploy Key Name** | `--github-deploy-key-secret` | `--deploy-key-secret` | `GITHUB_DEPLOY_KEY_SECRET_NAME` | `github-deploy-key` (must be pre-created in Secret Manager) |
-
-### `deploy.sh` Options
-
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `-p`, `--project ID` | `GOOGLE_CLOUD_PROJECT`, `GCP_PROJECT`, or `gcloud` config | Target Google Cloud Project ID. |
-| `--okf-repo REPO` | *(required — no default)* | Target OKF GitHub repository (`owner/repo` or full GitHub SSH/HTTPS URL) with `main` and `new_version` branches (or set `OKF_GITHUB_REPO`). |
-| `--github-deploy-key-secret NAME` | `github-deploy-key` | Name of the pre-created Secret Manager secret containing the SSH private deploy key (or set `GITHUB_DEPLOY_KEY_SECRET_NAME`). |
-| `--region REGION` | `us-central1` | GCP region for Cloud Run, Artifact Registry, and Vertex AI. |
-| `--bq-location LOCATION` | `US` | BigQuery dataset and Gemini connection location. |
-| `--artifact-repo REPO` | `cloud-run-source-deploy` | Artifact Registry Docker repository ID. |
-| `--service-name NAME` | `feedbackloop-frontend` | Cloud Run frontend service name. |
-| `--frontend-image URI` | auto-built if unset | Pre-built container image URI for Cloud Run (skips Cloud Build when set). |
-| `--service-account EMAIL` | Compute Engine default SA | Existing service account email for Cloud Run. |
-| `--create-service-account` | `false` | Create and use a dedicated service account instead of the default Compute Engine SA. |
-| `--service-account-id ID` | `feedbackloop-app-sa` | Service account ID when `--create-service-account` is set. |
-| `--allow-public-allusers` | `false` | Bind `roles/run.invoker` to `allUsers`. |
-| `--require-invoker-iam` | `false` | Enforce Cloud Run IAM invoker checks. |
-| `--enable-iap` | `false` | Enable Identity-Aware Proxy (IAP) on Cloud Run (implies `--require-invoker-iam`). |
-| `--iap-member MEMBER` | — | IAM member granted `roles/iap.httpsResourceAccessor` when `--enable-iap` is set (repeatable). |
-| `-y`, `--auto-approve` | `false` | Skip interactive confirmation prompt. |
-| `--build-image` | auto-enabled if missing/changed | Force a Cloud Build rebuild of the frontend container image. |
-| `--deploy-agents` | `true` | Deploy/update the three Vertex AI Agent Engine agents. |
-| `--skip-agents` | `false` | Skip Vertex AI Agent Engine deploy scripts (infrastructure/frontend only). |
-| `--dry-run`, `--plan-only` | `false` | Print resolved configuration and planned steps without modifying GCP. |
-| `-h`, `--help` | — | Display usage and all available options. |
-
-### What `deploy.sh` Provisions
-
-Running `./deploy.sh` provisions and wires together:
-
-1. **Google Cloud APIs:** Enables `aiplatform`, `run`, `secretmanager`, `bigquery`, `bigqueryconnection`, `bigquerystorage`, `cloudbuild`, `artifactregistry`, `cloudresourcemanager`, `compute`, `iam`, `serviceusage`, `storage`, `logging`, `monitoring`, `cloudtrace`, `telemetry`, and conditionally `iap` when `--enable-iap` is set.
-2. **IAM Roles:** Grants required roles to both the Cloud Run application service account (`<project-number>-compute@developer.gserviceaccount.com` by default, or a dedicated `feedbackloop-app-sa`) and the Vertex AI Reasoning Engine service agent (`service-<project-number>@gcp-sa-aiplatform-re.iam.gserviceaccount.com`, including `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, `roles/bigquery.connectionUser`, `roles/secretmanager.secretAccessor`, and `roles/aiplatform.user`).
-3. **BigQuery Datasets, Table & Vertex AI Connection:** Creates datasets `agent_telemetry` and `demo`, table `demo.customer_ratings`, and Cloud Resource connection `US.gemini` (with `roles/aiplatform.user` granted to its connection service account and `roles/bigquery.connectionUser` granted to the Reasoning Engine service agent so the Auditor Agent can execute BigQuery `AI.*` SQL functions).
-4. **Secret Manager IAM:** Verifies your pre-created Secret Manager deploy-key secret (`github-deploy-key` by default, configurable via `--github-deploy-key-secret` / `GITHUB_DEPLOY_KEY_SECRET_NAME`) and binds `roles/secretmanager.secretAccessor` permissions.
-5. **Artifact Registry & Cloud Build:** Creates the Docker repository (`cloud-run-source-deploy` by default) and builds/pushes the frontend container image via Cloud Build (`BUILD_REVISION_HASH` triggers a fresh Cloud Run revision on rebuilds).
-6. **Vertex AI Agent Engine (3 Agents):** Deploys `customer_service_agent`, `customer_agent`, and `auditor_agent` with OpenTelemetry cloud export enabled (`--otel_to_cloud`), `OKF_GITHUB_REPO` and `GITHUB_DEPLOY_KEY_SECRET_NAME` wired in, and `git` + `openssh-client` installed into the `customer_service_agent` and `auditor_agent` runtime containers for GitHub SSH deploy-key sync.
-7. **Cloud Run Frontend:** Deploys `feedbackloop-frontend` with always-allocated CPU (`--no-cpu-throttling`), Vertex AI environment variables, Agent Engine IDs, and optional Identity-Aware Proxy protection (`--enable-iap`, `--iap-member`).
-
 ### Deployment Notes
 
 * **Secret Manager Deploy Key:** Credentials are never hardcoded or stored in repository files. Pre-create the secret in Secret Manager before running `./deploy.sh` (see Step 5 above). To rotate the key later, add a new version:
@@ -405,51 +360,4 @@ Running `./deploy.sh` provisions and wires together:
   OKF_GITHUB_REPO="$YOUR_OKF_GITHUB_REPO" \
   python <agent_dir>/deploy.py --project="$YOUR_GCP_PROJECT_ID" --region=us-central1 --otel_to_cloud
   ```
-
----
-
-## 7. Reset Demo State (Run Fresh Demo)
-
-> [!WARNING]
-> **Always use `reset_demo_state.py` (`TRUNCATE TABLE`) to clear demo data.** Do **not** delete/recreate the `agent_telemetry` dataset or drop `agent_telemetry.agent_events` while Vertex AI Agent Engine is warm. The ADK `BigQueryAgentAnalyticsPlugin` caches table creation in-process, so dropping or recreating the dataset/table underneath warm agent instances causes subsequent BigQuery Storage Write API writes to fail with `403` errors.
-
-To reset the demo environment to a clean slate (reusing `YOUR_GCP_PROJECT_ID` and `YOUR_OKF_GITHUB_REPO` from Section 6, or setting `OKF_GITHUB_REPO` / `GITHUB_DEPLOY_KEY_SECRET_NAME` directly):
-
-```bash
-# Activate the virtual environment (created during deployment)
-source .venv/bin/activate
-
-# Preview what will be reset (both BigQuery and Git by default)
-python3 reset_demo_state.py \
-  --project "$YOUR_GCP_PROJECT_ID" \
-  --okf-repo "$YOUR_OKF_GITHUB_REPO" \
-  --dry-run
-
-# Run full reset with interactive confirmation prompt
-python3 reset_demo_state.py \
-  --project "$YOUR_GCP_PROJECT_ID" \
-  --okf-repo "$YOUR_OKF_GITHUB_REPO"
-
-# Run full reset automatically without confirmation (with optional custom secret name)
-python3 reset_demo_state.py \
-  --project "$YOUR_GCP_PROJECT_ID" \
-  --okf-repo "$YOUR_OKF_GITHUB_REPO" \
-  --deploy-key-secret github-deploy-key \
-  -y
-
-# Reset ONLY BigQuery tables
-python3 reset_demo_state.py --project "$YOUR_GCP_PROJECT_ID" --bq-only -y
-
-# Reset ONLY GitHub OKF dynamic context branches (new_version and main)
-python3 reset_demo_state.py \
-  --project "$YOUR_GCP_PROJECT_ID" \
-  --okf-repo "$YOUR_OKF_GITHUB_REPO" \
-  --git-only -y
-```
-
-This utility supports:
-1. **BigQuery Truncation (`--bq-only` or default):** Executes `TRUNCATE TABLE` on `demo.customer_ratings` and `agent_telemetry.agent_events` (preserving schema, clustering, partitioning, and warm Agent Engine write streams, and skipping gracefully if a table has not been lazily created yet).
-2. **GitHub Context Reset (`--git-only` or default):** Uses the Secret Manager deploy key (`--deploy-key-secret` / `GITHUB_DEPLOY_KEY_SECRET_NAME`, default `github-deploy-key`) to clear `dynamic_context.md` from branch `new_version` in your OKF GitHub repository (`--okf-repo` / `OKF_GITHUB_REPO`), merge into `main`, and push both branches to restore the agent to baseline demeanor.
-
-
 
